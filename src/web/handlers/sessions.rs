@@ -13,6 +13,7 @@ use super::super::protocol::{
 use super::super::state::WebServerState;
 use super::{err500, resolve_dir, strip_verbatim};
 use crate::agent::event::Interjection;
+use crate::agent::{INIT_PLAN_MODE_MESSAGE, PromptExpansion};
 
 #[derive(Deserialize)]
 pub(super) struct SessionsQuery {
@@ -368,52 +369,55 @@ pub(super) async fn interject(
         Ok(a) => a,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
-    // Plan mode is server-global (the run syncs it at its entry), so this
-    // flag is the run's effective value unless toggled mid-run. Mirrors the
-    // chat-entry guard: an expanded /init would inject a doomed
-    // create-AGENTS.md prompt into a read-only run.
-    if state.manager.global_plan()
-        && crate::agent::parse_slash_input(&req.message)
-            .map(|(n, _)| n)
-            .as_deref()
-            == Some(crate::agent::command_def::INIT_COMMAND_NAME)
-    {
-        return (
-            StatusCode::CONFLICT,
-            "当前为只读规划模式，无法插话 /init。请先退出规划模式，再运行 /init。",
-        )
-            .into_response();
-    }
     // Prompt-style slash commands (/init, custom commands) expand here, at
-    // submission time: the run task holds the session lock for its whole
-    // duration, so ChatSession's registry is unreachable — re-discover from
-    // the session's work_dir instead (same as GET /api/commands). The echo
-    // still shows the raw `/cmd` text; only the injected content is expanded.
-    let content = match state
+    // submission time through the shared entry (plan-mode /init guard
+    // included): the run task holds the session lock for its whole duration,
+    // so ChatSession's registry is unreachable — scan the session's work_dir
+    // live instead (same source as GET /api/commands and the run's own
+    // re-scan). Plan mode is server-global (the run syncs it at its entry),
+    // so the global flag is the run's effective value unless toggled mid-run.
+    let expansion = match state
         .manager
         .storage()
         .get_session_work_dir(&req.session_id)
         .await
     {
-        Ok(Some(dir)) => crate::agent::CommandRegistry::discover(std::path::Path::new(&dir))
-            .ok()
-            .and_then(|r| r.render_prompt_command(&req.message))
-            .unwrap_or_else(|| req.message.clone()),
-        _ => req.message.clone(),
+        // A failed scan must not un-register `/init` — that would let the
+        // plan-mode guard slip — so fall back to the builtins
+        Ok(Some(dir)) => {
+            let dir = std::path::Path::new(&dir);
+            crate::agent::CommandRegistry::discover(dir)
+                .unwrap_or_else(|_| crate::agent::CommandRegistry::builtins_only(dir))
+                .expand_for_send(&req.message, state.manager.global_plan())
+        }
+        _ => PromptExpansion::NotACommand,
+    };
+    if expansion == PromptExpansion::InitBlockedInPlanMode {
+        return (StatusCode::CONFLICT, INIT_PLAN_MODE_MESSAGE).into_response();
+    }
+    // The echo still shows the raw `/cmd` text; only the injected content is
+    // expanded. Mention offsets are computed against the raw text; a rendered
+    // template shifts them — drop them instead of emitting wrong ranges
+    // (align with TUI interject_one).
+    let (content, mentions) = match expansion {
+        PromptExpansion::Rendered(rendered) => (rendered, Vec::new()),
+        _ => (
+            req.message.clone(),
+            req.mentions
+                .into_iter()
+                .map(|m| crate::agent::event::Mention {
+                    start: m.start,
+                    end: m.end,
+                    kind: m.kind,
+                })
+                .collect(),
+        ),
     };
     let interjection = Interjection {
         client_id: req.client_id,
         content,
         attachments,
-        mentions: req
-            .mentions
-            .into_iter()
-            .map(|m| crate::agent::event::Mention {
-                start: m.start,
-                end: m.end,
-                kind: m.kind,
-            })
-            .collect(),
+        mentions,
     };
     if state.manager.try_interject(&req.session_id, interjection) {
         StatusCode::OK.into_response()

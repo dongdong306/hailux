@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use super::{App, AppState, Message};
 use crate::agent::Tool;
-use crate::agent::command_def::INIT_COMMAND_NAME;
 use crate::agent::event::CoreEvent;
 use crate::agent::subagent::{self, TaskTool};
+use crate::agent::{INIT_PLAN_MODE_MESSAGE, PromptExpansion};
 use crate::session::title;
 use crate::storage::{MessageRole, StoredMessage, plan_mode_runtime_meta};
 use crate::tui::command;
@@ -637,25 +637,31 @@ impl App {
                 }
             }
             command::MatchedCommand::Prompt { name, args } => {
-                if let Some(cmd) = self.command_registry.find(&name) {
-                    // /init needs to write AGENTS.md, but plan mode filters out write/edit tools, so
-                    // running it directly fails silently (the LLM can only emit text, not write files).
-                    if name == INIT_COMMAND_NAME && self.plan_mode {
+                // Shared expansion entry: the plan-mode /init guard lives
+                // there (/init needs write tools, which plan mode filters out,
+                // so running it directly fails silently)
+                match self
+                    .command_registry
+                    .expand_parsed(&name, &args, self.plan_mode)
+                {
+                    PromptExpansion::Rendered(rendered) => {
                         self.input.clear();
                         self.cmd_suggestion.show = false;
                         self.cmd_suggestion.items.clear();
-                        self.messages.push(Message::Agent(
-                            "当前为只读规划模式，无法创建 AGENTS.md。请先 /plan 退出规划模式，再运行 /init。".to_string(),
-                        ));
-                        self.render.dirty = true;
-                        return Ok(());
+                        self.handle_user_message(rendered, Vec::new(), Vec::new())
+                            .await?;
                     }
-                    let rendered = cmd.render(&args);
-                    self.input.clear();
-                    self.cmd_suggestion.show = false;
-                    self.cmd_suggestion.items.clear();
-                    self.handle_user_message(rendered, Vec::new(), Vec::new())
-                        .await?;
+                    PromptExpansion::InitBlockedInPlanMode => {
+                        self.input.clear();
+                        self.cmd_suggestion.show = false;
+                        self.cmd_suggestion.items.clear();
+                        self.messages
+                            .push(Message::Agent(INIT_PLAN_MODE_MESSAGE.to_string()));
+                        self.render.dirty = true;
+                    }
+                    // match_command only yields Prompt for a registered name;
+                    // leave the input intact if that invariant ever breaks
+                    PromptExpansion::NotACommand => {}
                 }
             }
         }
@@ -1017,6 +1023,12 @@ impl App {
         attachments: Vec<crate::agent::media::Attachment>,
         mention_display: Vec<(String, String)>,
     ) -> Result<()> {
+        // A submit may run long after the text was typed (queue drain, a
+        // draft restored around a programmatic submit) — rescan
+        // unconditionally so a command added meanwhile still expands
+        if text.trim_start().starts_with('/') {
+            self.refresh_commands();
+        }
         if let Some(matched) = command::match_command(&text, &self.command_registry) {
             self.handle_command(matched).await
         } else {
@@ -1077,19 +1089,34 @@ impl App {
             return Ok(());
         }
         if self.is_processing {
+            self.refresh_commands();
             let item = &self.queue[pos];
-            let rendered = self.command_registry.render_prompt_command(&item.text);
+            let (content, expanded) = match self
+                .command_registry
+                .expand_for_send(&item.text, self.plan_mode)
+            {
+                PromptExpansion::Rendered(rendered) => (rendered, true),
+                // Same guard as the submit path: a /init queued before
+                // plan mode was toggled on must not inject a doomed prompt
+                PromptExpansion::InitBlockedInPlanMode => {
+                    self.messages
+                        .push(Message::Agent(INIT_PLAN_MODE_MESSAGE.to_string()));
+                    self.render.dirty = true;
+                    return Ok(());
+                }
+                PromptExpansion::NotACommand => (item.text.clone(), false),
+            };
             // Mention offsets are computed against the raw text; a rendered
             // command template shifts them — drop mentions there instead of
             // emitting wrong ranges
-            let mentions = if rendered.is_some() {
+            let mentions = if expanded {
                 Vec::new()
             } else {
                 mentions_for(&item.text, &item.mention_display)
             };
             let ok = self.agent.interject(crate::agent::event::Interjection {
                 client_id: client_id.to_string(),
-                content: rendered.unwrap_or_else(|| item.text.clone()),
+                content,
                 attachments: item.all_attachments(),
                 mentions,
             });

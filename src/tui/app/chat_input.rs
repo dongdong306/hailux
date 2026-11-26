@@ -14,6 +14,12 @@ use crate::tui::input::ElementKind;
 
 const LARGE_PASTE_CHAR_THRESHOLD: usize = 200;
 
+/// Minimum interval between command-directory scans driven by typing. A scan
+/// reads and parses every command file and `refresh_suggestions` runs on each
+/// keystroke of a `/` prefix; the menu only needs to be roughly fresh, while
+/// submit and interjection rescan unconditionally.
+const COMMAND_RESCAN_INTERVAL: Duration = Duration::from_secs(1);
+
 impl App {
     pub(super) async fn handle_chat_key(&mut self, key: KeyEvent) -> Result<()> {
         // Ctrl+V Release leak (Windows Terminal only): with an image
@@ -110,6 +116,12 @@ impl App {
                         if self.paste_burst.newline_should_insert(now) {
                             self.paste_burst.extend_window(now);
                         }
+                    } else if let Some(entry) = self.take_open_suggestion() {
+                        // Idle-state parity: Enter accepts the highlighted
+                        // completion instead of submitting the raw prefix
+                        self.route_accepted_command(entry).await?;
+                    } else if let Some(matched) = self.take_runnable_ui_command() {
+                        self.handle_command(matched).await?;
                     } else {
                         self.enqueue_current();
                     }
@@ -218,7 +230,12 @@ impl App {
             }
             KeyCode::Tab => {
                 if self.cmd_suggestion.show && !self.cmd_suggestion.items.is_empty() {
-                    self.apply_suggestion();
+                    if self.is_processing {
+                        let entry = self.cmd_suggestion.items[self.cmd_suggestion.selected].clone();
+                        self.route_accepted_command(entry).await?;
+                    } else {
+                        self.apply_suggestion();
+                    }
                 }
             }
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -457,19 +474,83 @@ impl App {
         self.refresh_suggestions();
     }
 
+    /// The completion highlighted while the input is still a bare `/prefix`
+    /// (`completion_prefix`), if the menu is open. Once arguments follow,
+    /// Enter means "send" — `refresh_suggestions` closes the menu by then,
+    /// and the prefix check keeps a stale menu from swallowing the text.
+    fn take_open_suggestion(&self) -> Option<command::CommandEntry> {
+        if !self.cmd_suggestion.show || self.cmd_suggestion.items.is_empty() {
+            return None;
+        }
+        Self::completion_prefix(self.input.text())?;
+        Some(self.cmd_suggestion.items[self.cmd_suggestion.selected].clone())
+    }
+
+    /// Enter/Tab on an open completion: apply it to the input box like the
+    /// idle state does, then route — runnable UI commands execute
+    /// immediately, the rest is refused as unqueueable, prompt commands fill
+    /// in and wait for arguments (the next Enter sends, with or without them).
+    async fn route_accepted_command(&mut self, entry: command::CommandEntry) -> Result<()> {
+        let name = entry.name.clone();
+        // `set_text` drops the input elements, so drop the data behind them
+        // too (same as `apply_suggestion`)
+        self.input.set_text(format!("/{name} "));
+        self.pending_images.clear();
+        self.pending_pastes.clear();
+        self.file_picker.pending_mentions.clear();
+        self.cmd_suggestion.show = false;
+        self.cmd_suggestion.items.clear();
+        if !entry.is_ui {
+            return Ok(());
+        }
+        let Some(command::MatchedCommand::Ui { cmd, .. }) =
+            command::match_command(&format!("/{name}"), &self.command_registry)
+        else {
+            return Ok(());
+        };
+        if !cmd.runnable_while_busy() {
+            self.messages
+                .push(Message::Agent(format!("/{name} 需等待当前任务结束后执行")));
+            self.render.dirty = true;
+            return Ok(());
+        }
+        self.handle_command(command::MatchedCommand::Ui {
+            cmd,
+            args: String::new(),
+        })
+        .await
+    }
+
+    /// Running-state Enter: UI commands that are safe mid-run (see
+    /// `Command::runnable_while_busy`) execute immediately instead of being
+    /// refused as unqueueable — Ctrl+M is the one shortcut that already does
+    /// this; Ctrl+N / Ctrl+X are context swaps this path deliberately
+    /// refuses. `handle_command` consumes the input box along with its
+    /// pending paste/image state, which is the same trade-off the idle-state
+    /// UI commands make.
+    fn take_runnable_ui_command(&mut self) -> Option<command::MatchedCommand> {
+        let raw = self.input.text().to_string();
+        match command::match_command(&raw, &self.command_registry)? {
+            command::MatchedCommand::Ui { cmd, args } if cmd.runnable_while_busy() => {
+                Some(command::MatchedCommand::Ui { cmd, args })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn enqueue_current(&mut self) {
         let raw = self.input.text().to_string();
-        // UI commands cannot be queued: bail before any take/expand consumes
-        // pending state the input box still displays (placeholders would
-        // survive while the data behind them is gone)
+        // UI commands that swap the agent context or start another run cannot
+        // be queued: bail before any take/expand consumes pending state the
+        // input box still displays (placeholders would survive while the
+        // data behind them is gone)
         let first_word = raw.split_whitespace().next().unwrap_or("");
         if let Some(name) = first_word.strip_prefix('/')
             && let Some(entry) = self.command_entries.iter().find(|e| e.name == name)
             && entry.is_ui
         {
-            self.messages.push(Message::Agent(
-                "UI 命令无法排队，请等待当前任务结束后直接执行".to_string(),
-            ));
+            self.messages
+                .push(Message::Agent(format!("/{name} 需等待当前任务结束后执行")));
             self.render.dirty = true;
             return;
         }
@@ -595,25 +676,63 @@ impl App {
         }
     }
 
+    /// Re-scan the command files so a command added or edited while the TUI
+    /// is open shows up in the completion list and expands on submit. A scan
+    /// failure keeps the previous set.
+    pub(super) fn refresh_commands(&mut self) {
+        let Ok(registry) =
+            crate::agent::CommandRegistry::discover(std::path::Path::new(&self.work_dir))
+        else {
+            return;
+        };
+        self.command_registry = registry;
+        self.command_entries = command::build_all_entries(&self.command_registry);
+        self.commands_scanned_at = Some(Instant::now());
+    }
+
+    /// [`Self::refresh_commands`] at most once per `COMMAND_RESCAN_INTERVAL` —
+    /// the typing-driven variant, so the input hot path does no per-keystroke
+    /// directory I/O.
+    fn refresh_commands_throttled(&mut self) {
+        if self
+            .commands_scanned_at
+            .is_some_and(|t| t.elapsed() < COMMAND_RESCAN_INTERVAL)
+        {
+            return;
+        }
+        self.refresh_commands();
+    }
+
     pub(super) fn refresh_suggestions(&mut self) {
-        if self.input.text().starts_with('/') {
-            let trimmed = self.input.text().trim_start();
-            let prefix = trimmed[1..].trim_start();
-            let cmd_prefix = prefix.split_whitespace().next().unwrap_or(prefix);
-            let indices = command::filter_completions(&self.command_entries, cmd_prefix);
-            self.cmd_suggestion.items = indices
-                .iter()
-                .map(|&i| self.command_entries[i].clone())
-                .collect();
-            if self.cmd_suggestion.items.is_empty() {
-                self.cmd_suggestion.show = false;
-            } else {
-                self.cmd_suggestion.show = true;
-                self.cmd_suggestion.selected = 0;
-            }
-        } else {
+        let Some(cmd_prefix) = Self::completion_prefix(self.input.text()).map(str::to_owned) else {
             self.cmd_suggestion.show = false;
             self.cmd_suggestion.items.clear();
+            return;
+        };
+        self.refresh_commands_throttled();
+        let indices = command::filter_completions(&self.command_entries, &cmd_prefix);
+        self.cmd_suggestion.items = indices
+            .iter()
+            .map(|&i| self.command_entries[i].clone())
+            .collect();
+        if self.cmd_suggestion.items.is_empty() {
+            self.cmd_suggestion.show = false;
+        } else {
+            self.cmd_suggestion.show = true;
+            self.cmd_suggestion.selected = 0;
+        }
+    }
+
+    /// The command-name prefix being completed: `Some` only while the input
+    /// is `/` plus at most one token. Once arguments follow the token, Enter
+    /// means "send" — the menu must be closed so it cannot overwrite the
+    /// typed text (idle Enter applies the suggestion, busy Enter routes it).
+    fn completion_prefix(text: &str) -> Option<&str> {
+        let after_slash = text.trim_start().strip_prefix('/')?.trim_start();
+        match after_slash.split_once(char::is_whitespace) {
+            Some((_, rest)) if !rest.trim().is_empty() => None,
+            Some((token, _)) => Some(token),
+            None => Some(after_slash),
         }
     }
 
@@ -810,5 +929,22 @@ mod tests {
         assert!(App::image_path_from_paste(r"C:\docs\readme.txt").is_none());
         assert!(App::image_path_from_paste("hello world").is_none());
         assert!(App::image_path_from_paste("").is_none());
+    }
+
+    #[test]
+    fn completion_prefix_only_while_the_name_is_incomplete() {
+        // `/` alone lists everything; a partial name narrows it, and a space
+        // right after the token is still "completing"
+        assert_eq!(App::completion_prefix("/"), Some(""));
+        assert_eq!(App::completion_prefix("/ "), Some(""));
+        assert_eq!(App::completion_prefix("  /rev "), Some("rev"));
+        assert_eq!(App::completion_prefix("/s"), Some("s"));
+        // Arguments typed: Enter must send, so no completion may be accepted
+        assert_eq!(App::completion_prefix("/review src/main.rs"), None);
+        assert_eq!(App::completion_prefix("/plan on"), None);
+        assert_eq!(App::completion_prefix("/review\nsrc"), None);
+        // Not a command
+        assert_eq!(App::completion_prefix("hello /rev"), None);
+        assert_eq!(App::completion_prefix(""), None);
     }
 }
