@@ -487,6 +487,7 @@ impl App {
             mention_images,
             mention_display,
             in_flight: false,
+            plan_mode: self.plan_mode,
         });
         self.input.clear();
         self.pending_pastes.clear();

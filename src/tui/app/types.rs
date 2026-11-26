@@ -165,6 +165,10 @@ pub(crate) struct QueuedItem {
     /// `CoreEvent::UserMessage` echo / `InterjectDropped` release); blocks
     /// double-interject, edit and delete
     pub in_flight: bool,
+    /// Plan mode was on when the item was queued: the queue strip renders
+    /// its `>` prefix in the plan badge color (display-only; send-time
+    /// plan-mode semantics still come from the ambient mode)
+    pub plan_mode: bool,
 }
 
 impl QueuedItem {
@@ -271,6 +275,7 @@ mod tests {
             mention_images: vec![inline_img],
             mention_display: Vec::new(),
             in_flight: false,
+            plan_mode: false,
         };
         let all = item.all_attachments();
         assert_eq!(all.len(), 2);

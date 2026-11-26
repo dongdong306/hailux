@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::app::types::Message;
 use super::command;
 use super::history_cell::{
-    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, CHAT_PASTE, HistoryCell, PLAN_BADGE,
+    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, CHAT_PASTE, HistoryCell, PLAN_BADGE, SENDING_TAG,
 };
 use super::input::ElementKind;
 
@@ -80,6 +80,18 @@ pub fn queue_strip_height(total: usize) -> u16 {
     }
 }
 
+/// One queued-message preview row in the strip above the input box
+pub struct QueueRow {
+    pub text: String,
+    /// Delivery in progress (interjection accepted, waiting for the echo);
+    /// takes precedence over `plan_mode` — in-flight rows always render the
+    /// spinner in dim gray, never the plan badge color
+    pub in_flight: bool,
+    /// Queued while plan mode was on: the `>` prefix keeps the plan badge color
+    /// (ignored while `in_flight`)
+    pub plan_mode: bool,
+}
+
 pub struct ChatWidget<'a> {
     pub messages: &'a [Message],
     pub cells: &'a [Box<dyn HistoryCell>],
@@ -89,7 +101,7 @@ pub struct ChatWidget<'a> {
     pub should_auto_scroll: bool,
     pub last_total_lines: u16,
     pub is_processing: bool,
-    pub queued: Vec<String>,
+    pub queued: Vec<QueueRow>,
     pub model_name: &'a str,
     pub input_scroll_row: u16,
     pub input_area_height: u16,
@@ -556,11 +568,8 @@ impl<'a> ChatWidget<'a> {
 
         let avail = inner.width.saturating_sub(3) as usize;
         let mut lines = Vec::new();
-        for text in self.queued.iter().take(3) {
-            lines.push(Line::from(Span::styled(
-                format!("> {}", truncate_chars(text, avail)),
-                Style::default().fg(Color::Gray),
-            )));
+        for row in self.queued.iter().take(3) {
+            lines.push(queue_row(row, avail, self.spinner_frame));
         }
         if total > 3 {
             lines.push(Line::from(Span::styled(
@@ -795,6 +804,36 @@ impl<'a> ChatWidget<'a> {
     }
 }
 
+/// Builds one queue-strip row: normal rows use a `> ` prefix (plan badge
+/// color when queued in plan mode); in-flight rows swap the prefix for the
+/// spinner, dim the text and append the sending tag (truncation reserves
+/// its width so the tag is never clipped)
+fn queue_row(row: &QueueRow, avail: usize, spinner_frame: usize) -> Line<'static> {
+    if row.in_flight {
+        let style = Style::default().fg(Color::DarkGray);
+        let spinner = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
+        let text_avail = avail.saturating_sub(UnicodeWidthStr::width(SENDING_TAG));
+        Line::from(vec![
+            Span::styled(format!("{spinner} "), style),
+            Span::styled(truncate_chars(&row.text, text_avail), style),
+            Span::styled(SENDING_TAG.to_string(), style),
+        ])
+    } else {
+        let prefix_color = if row.plan_mode {
+            PLAN_BADGE
+        } else {
+            Color::Gray
+        };
+        Line::from(vec![
+            Span::styled("> ".to_string(), Style::default().fg(prefix_color)),
+            Span::styled(
+                truncate_chars(&row.text, avail),
+                Style::default().fg(Color::Gray),
+            ),
+        ])
+    }
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut out = String::new();
     let mut w = 0usize;
@@ -859,4 +898,48 @@ fn build_progress_bar(ratio: f64, width: usize) -> Vec<Span<'static>> {
     }
 
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_row_in_flight_appends_sending_tag_within_avail() {
+        let row = QueueRow {
+            text: "hello world".to_string(),
+            in_flight: true,
+            plan_mode: false,
+        };
+        let line = queue_row(&row, 40, 0);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with(&format!("{} ", SPINNER_FRAMES[0])));
+        assert!(text.contains("[发送中]"));
+        assert!(UnicodeWidthStr::width(text.as_str()) <= 42);
+    }
+
+    #[test]
+    fn queue_row_plan_mode_prefix_uses_badge_color() {
+        let line = queue_row(
+            &QueueRow {
+                text: "hi".to_string(),
+                in_flight: false,
+                plan_mode: true,
+            },
+            40,
+            0,
+        );
+        assert_eq!(line.spans[0].style.fg, Some(PLAN_BADGE));
+
+        let line = queue_row(
+            &QueueRow {
+                text: "hi".to_string(),
+                in_flight: false,
+                plan_mode: false,
+            },
+            40,
+            0,
+        );
+        assert_eq!(line.spans[0].style.fg, Some(Color::Gray));
+    }
 }
