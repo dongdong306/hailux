@@ -100,6 +100,16 @@ impl ChatSession {
         &self.storage
     }
 
+    /// Re-scan the command files. Long-lived web instances would otherwise
+    /// keep expanding against the snapshot taken at construction, so a
+    /// command created or edited while the server runs never takes effect
+    /// (a scan failure keeps the previous set).
+    pub fn refresh_command_registry(&mut self) {
+        if let Ok(registry) = CommandRegistry::discover(&self.work_dir) {
+            self.command_registry = registry;
+        }
+    }
+
     pub fn shared(&self) -> &Arc<SessionShared> {
         &self.shared
     }
@@ -520,6 +530,29 @@ mod tests {
         session.storage().mark_messages_compacted(&a).await.unwrap();
         session.switch_session(&a).await.unwrap();
         assert!(!session.agent().plan_context());
+
+        std::fs::remove_dir_all(&work_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn refresh_command_registry_picks_up_new_files() {
+        let (mut session, work_dir) = make_session().await;
+        assert!(session.command_registry.find("late").is_none());
+
+        let cmd_dir = work_dir.join(".hailux").join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("late.md"),
+            "---\ndescription: added later\n---\nLate: $ARGUMENTS",
+        )
+        .unwrap();
+
+        // Without a refresh the instance keeps its construction-time snapshot
+        assert!(session.command_registry.find("late").is_none());
+        session.refresh_command_registry();
+        let cmd = session.command_registry.find("late").expect("late command");
+        assert_eq!(cmd.description(), "added later");
+        assert_eq!(cmd.render("x"), "Late: x");
 
         std::fs::remove_dir_all(&work_dir).ok();
     }

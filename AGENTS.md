@@ -142,9 +142,25 @@ subagent delegation, and custom slash commands.
     Isolation: own event channel — only the final text result returns to the main agent,
     tool-call progress forwarded to the main UI (truncated to 2000 chars); `question` and
     `task` tools are never registered for subagents; access filtered by frontmatter.
-  - `command_def.rs` — Custom slash commands: `.md` files (frontmatter `description`).
-    `CommandRegistry` unifies builtin and custom prompt commands; priority:
-    project > global > builtin.
+  - `command_def.rs` — Slash commands, shared by TUI and Web. `SLASH_COMMANDS` is the
+    single UI-command table (name / description / `WebCommandKind` — the web lists only
+    non-Hidden entries with that kind); `match_command` = UI first, then prompt.
+    `CommandRegistry` unifies builtin and custom prompt commands (`.md` files with
+    frontmatter `description`); priority: project > global > builtin. Every send path
+    (TUI submit/interject, Web runner/interject) expands through
+    `expand_for_send` / `expand_parsed` (`PromptExpansion`), which owns the plan-mode
+    `/init` guard; a failed scan falls back to `CommandRegistry::builtins_only` so
+    `/init` stays registered and the guard cannot slip. Long-lived surfaces re-scan
+    before expanding so command files added while the app runs take effect: the web
+    runner calls `ChatSession::refresh_command_registry()`; the TUI calls
+    `App::refresh_commands()` (unconditionally on submit/interjection, throttled to
+    once per second while the completion menu is open — never a per-keystroke
+    directory scan). The completion menu is only open while the input is `/` plus at
+    most one command token (`App::completion_prefix`); once arguments follow, Enter
+    sends — a stale menu must never overwrite typed text. While a TUI task is
+    running, UI commands with `runnable_while_busy()` (panels, pickers, mode
+    toggles, /share, /exit) execute immediately on Enter like Ctrl+M;
+    /new /sessions /compact are refused as unqueueable.
   - `agents_md.rs` — Discovers `AGENTS.md` files for system-prompt injection (paths and
     priority described in the note at the top of this file).
   - `utils.rs` — `compare_mtime`, `split_frontmatter` / `strip_frontmatter_value`
@@ -209,7 +225,8 @@ subagent delegation, and custom slash commands.
   (history rendering units by cell type: message/tool/task/todo/diff/`ask_user_render.rs`
   — incl. `parse_ask_user_pairs`), `event.rs` (async event channel),
   `input.rs` (paste detection — PasteBurst is a complex timing-based state machine, be
-  careful when modifying input handling), `command.rs` (slash commands), `terminal.rs`
+  careful when modifying input handling), `command.rs` (re-export facade over
+  `agent::command_def`), `terminal.rs`
   (init/restore + panic hook); other files render panels (pickers, viewers, setup,
   markdown).
 - `web/` (frontend dir at repo root) — React 19 + assistant-ui + zustand + Tailwind 4 +

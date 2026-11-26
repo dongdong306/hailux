@@ -24,6 +24,7 @@ use base64::Engine as _;
 
 use crate::agent::event::{CoreEvent, CoreEventTx, create_core_event_channel};
 use crate::agent::media;
+use crate::agent::{INIT_PLAN_MODE_MESSAGE, PromptExpansion};
 use crate::session::ChatSession;
 use crate::storage::{MessageRole, StoredMessage, plan_mode_runtime_meta};
 use crate::web::protocol::{self, ServerEvent};
@@ -130,27 +131,27 @@ pub(super) async fn run_chat_task(
 
     // ── Prompt-style slash command expansion (/init, custom commands)────────
     // UI-style commands (/compact etc.) are intercepted by the frontend and
-    // never reach this endpoint.
+    // never reach this endpoint. The instance may predate a command file the
+    // user added while the server ran (GET /api/commands scans live, so the
+    // menu would show it) — re-scan before expanding so both agree.
     // Align with TUI: the fully expanded prompt is used for persistence and sending.
-    let message = match session.command_registry.render_prompt_command(&message) {
-        Some(rendered) => {
-            // /init writes AGENTS.md and plan mode filters out write tools, so reject early (align with TUI guard)
-            let cmd_name = crate::agent::parse_slash_input(&message).map(|(n, _)| n);
-            if session.plan_mode()
-                && cmd_name.as_deref() == Some(crate::agent::command_def::INIT_COMMAND_NAME)
-            {
-                bus.publish(ServerEvent::Error {
-                    message:
-                        "当前为只读规划模式，无法创建 AGENTS.md。请先退出规划模式，再运行 /init。"
-                            .to_string(),
-                });
-                session.unbind_event_channel();
-                guard.finish();
-                return;
-            }
-            rendered
+    if crate::agent::parse_slash_input(&message).is_some() {
+        session.refresh_command_registry();
+    }
+    let message = match session
+        .command_registry
+        .expand_for_send(&message, session.plan_mode())
+    {
+        PromptExpansion::Rendered(rendered) => rendered,
+        PromptExpansion::InitBlockedInPlanMode => {
+            bus.publish(ServerEvent::Error {
+                message: INIT_PLAN_MODE_MESSAGE.to_string(),
+            });
+            session.unbind_event_channel();
+            guard.finish();
+            return;
         }
-        None => message,
+        PromptExpansion::NotACommand => message,
     };
 
     // Defensive fallback: the instance was bound to this session at creation

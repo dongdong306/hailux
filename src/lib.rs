@@ -120,7 +120,8 @@ pub fn build_agent_base(
         prompts::build_system_prompt(work_dir, &skills, &agent_md_entries, &subagents);
     agent.set_system_prompt(&system_prompt);
 
-    let command_registry = CommandRegistry::discover(work_dir).unwrap_or_default();
+    let command_registry = CommandRegistry::discover(work_dir)
+        .unwrap_or_else(|_| CommandRegistry::builtins_only(work_dir));
 
     Ok((agent, skills, command_registry, subagents))
 }

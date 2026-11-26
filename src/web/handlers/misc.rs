@@ -10,6 +10,7 @@ use super::super::protocol::{
 };
 use super::super::state::WebServerState;
 use super::{err500, resolve_dir, strip_verbatim};
+use crate::agent::command_def::SLASH_COMMANDS;
 
 fn mode_status(state: &WebServerState) -> ModeStatus {
     ModeStatus {
@@ -97,36 +98,29 @@ pub(super) struct CommandsQuery {
 /// - setting: /plan /yolo /effort match the toolbar toggles (immediate in
 ///   any state); /compact opens a new run, so while running the frontend
 ///   defers it until this run's RunComplete (with the queue drained).
-///   Other TUI UI-action commands (/new /sessions /tasks /share /exit) all
-///   have web UI entries or are meaningless here, so they are not listed.
+///
+/// The UI commands come from the shared table (`agent::command_def::SLASH_COMMANDS`,
+/// the one the TUI lists and matches against) filtered by their web kind:
+/// TUI-only entries (/new /sessions /tasks /share /exit) have sidebar or
+/// toolbar equivalents here and are not listed.
 pub(super) async fn list_commands(
     State(state): State<Arc<WebServerState>>,
     Query(q): Query<CommandsQuery>,
 ) -> Response {
     let dir = resolve_dir(&state, q.work_dir.as_deref());
-    let registry = crate::agent::CommandRegistry::discover(&dir).unwrap_or_default();
+    let registry = crate::agent::CommandRegistry::discover(&dir)
+        .unwrap_or_else(|_| crate::agent::CommandRegistry::builtins_only(&dir));
 
-    let mut commands: Vec<CommandInfoDto> = [
-        ("compact", "压缩上下文（总结历史对话）", "setting"),
-        ("plan", "切换规划模式（只读）", "setting"),
-        ("yolo", "切换 YOLO 模式（跳过权限确认）", "setting"),
-        (
-            "effort",
-            "设置思考强度（/effort low|high|max 直接设置）",
-            "setting",
-        ),
-        ("skills", "查看已加载的 skill", "view"),
-        ("mcp", "查看 MCP 服务器", "view"),
-        ("stats", "查看 token 用量统计", "view"),
-        ("models", "切换模型", "view"),
-    ]
-    .into_iter()
-    .map(|(name, description, kind)| CommandInfoDto {
-        name: name.to_string(),
-        description: description.to_string(),
-        kind: kind.to_string(),
-    })
-    .collect();
+    let mut commands: Vec<CommandInfoDto> = SLASH_COMMANDS
+        .iter()
+        .filter_map(|cmd| {
+            cmd.web.as_str().map(|kind| CommandInfoDto {
+                name: cmd.name.to_string(),
+                description: cmd.description.to_string(),
+                kind: kind.to_string(),
+            })
+        })
+        .collect();
     commands.extend(
         registry
             .list()
