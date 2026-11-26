@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::{App, AppState};
 use crate::tui::ask_user;
-use crate::tui::chat_widget::ChatWidget;
+use crate::tui::chat_widget::{ChatWidget, QueueRow};
 use crate::tui::history_cell::{self, HistoryCell, SessionHeaderCell, TooltipCell};
 use crate::tui::mcp_viewer::{self, render_mcp_viewer};
 use crate::tui::model_picker::{render_effort_picker, render_model_picker};
@@ -154,7 +154,11 @@ impl App {
             queued: self
                 .queue
                 .iter()
-                .map(|q| q.text.replace('\n', " "))
+                .map(|q| QueueRow {
+                    text: q.text.replace('\n', " "),
+                    in_flight: q.in_flight,
+                    plan_mode: q.plan_mode,
+                })
                 .collect::<Vec<_>>(),
             model_name: &self.resolved.display,
             input_scroll_row: self.input.input_scroll_row(),

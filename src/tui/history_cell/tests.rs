@@ -1,10 +1,30 @@
 use super::ask_user_render::parse_ask_user_pairs;
 use super::diff::{MAX_DISPLAY_DIFF_LINES, render_diff_from_json};
 use super::task_cells::{task_items_from_args, task_outcomes_from_result};
-use super::{HistoryCell, TaskStep, TaskToolCell, format_seconds};
+use super::{HistoryCell, TaskStep, TaskToolCell, UserMessageCell, format_seconds};
 
 fn spans_text(line: &ratatui::text::Line<'_>) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn user_message_cell_pending_marks_sending() {
+    let cell = UserMessageCell {
+        text: "hi".into(),
+        plan_mode: false,
+        mentions: vec![],
+        pending: true,
+    };
+    let pending_key = cell.cache_key();
+    let texts: Vec<String> = cell.display_lines(40).iter().map(spans_text).collect();
+    assert_eq!(texts.first().map(String::as_str), Some("> hi"));
+    assert_eq!(texts.last().map(String::as_str), Some("  [发送中]"));
+
+    let plain = UserMessageCell {
+        pending: false,
+        ..cell
+    };
+    assert_ne!(pending_key, plain.cache_key());
 }
 
 #[test]

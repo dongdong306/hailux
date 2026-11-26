@@ -6,7 +6,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::tui::event::TaskStatus;
 use crate::tui::markdown;
 
-use super::{CHAT_FG, CHAT_FILE_MENTION, HistoryCell, PLAN_BADGE, finish_hasher, wrap_text};
+use super::{
+    CHAT_FG, CHAT_FILE_MENTION, HistoryCell, PLAN_BADGE, SENDING_TAG, finish_hasher, wrap_text,
+};
 
 /// Session header card: rounded border showing model name and working directory
 pub(crate) struct SessionHeaderCell {
@@ -86,6 +88,9 @@ pub(crate) struct UserMessageCell {
     pub text: String,
     pub plan_mode: bool,
     pub mentions: Vec<std::ops::Range<usize>>,
+    /// Optimistic interjection bubble not yet confirmed by the echo:
+    /// dimmed text plus a trailing [发送中] marker line
+    pub pending: bool,
 }
 
 impl UserMessageCell {
@@ -132,6 +137,7 @@ impl HistoryCell for UserMessageCell {
         self.text.hash(&mut h);
         self.plan_mode.hash(&mut h);
         self.mentions.hash(&mut h);
+        self.pending.hash(&mut h);
         finish_hasher(h)
     }
 
@@ -141,26 +147,43 @@ impl HistoryCell for UserMessageCell {
         let content_w = width.saturating_sub(prefix_w);
 
         let bar_color = if self.plan_mode { PLAN_BADGE } else { CHAT_FG };
+        // Pending bubbles read as "not yet delivered": dim instead of bold
+        let (prefix_style, text_style) = if self.pending {
+            (
+                Style::default().fg(bar_color).add_modifier(Modifier::DIM),
+                Style::default().fg(CHAT_FG).add_modifier(Modifier::DIM),
+            )
+        } else {
+            (
+                Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+                Style::default().fg(CHAT_FG).add_modifier(Modifier::BOLD),
+            )
+        };
 
         let mut lines = Vec::new();
         for (i, chunks) in self.wrap_with_mentions(content_w).into_iter().enumerate() {
             let mut spans = Vec::new();
             if i == 0 {
-                spans.push(Span::styled(
-                    prefix.to_string(),
-                    Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(prefix.to_string(), prefix_style));
             } else {
                 spans.push(Span::raw("  "));
             }
             for (chunk, mention) in chunks {
                 let fg = if mention { CHAT_FILE_MENTION } else { CHAT_FG };
-                spans.push(Span::styled(
-                    chunk.to_string(),
-                    Style::default().fg(fg).add_modifier(Modifier::BOLD),
-                ));
+                let style = if mention {
+                    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+                } else {
+                    text_style
+                };
+                spans.push(Span::styled(chunk.to_string(), style));
             }
             lines.push(Line::from(spans));
+        }
+        if self.pending {
+            lines.push(Line::from(Span::styled(
+                SENDING_TAG.to_string(),
+                Style::default().fg(Color::DarkGray),
+            )));
         }
         lines
     }

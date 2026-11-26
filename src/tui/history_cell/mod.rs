@@ -132,6 +132,10 @@ pub(crate) const CHAT_FILE_MENTION: Color = Color::Rgb(251, 191, 36); // #FBBF24
 pub(crate) const CHAT_IMAGE: Color = Color::Rgb(167, 139, 250); // #A78BFA
 pub(crate) const PLAN_BADGE: Color = Color::Rgb(217, 159, 7); // #D99F07
 
+/// "Sending" marker shared by the queue strip and pending interjection
+/// bubbles (leading spaces indent it past the `> ` prefix)
+pub(crate) const SENDING_TAG: &str = "  [发送中]";
+
 /// Consecutive read-only tool calls merge into an ExploringCell
 pub(crate) fn messages_to_cells(
     messages: &[Message],
@@ -150,13 +154,14 @@ pub(crate) fn messages_to_cells(
                 text,
                 plan_mode,
                 mentions,
-                ..
+                pending_interject,
             } => {
                 last_plan_mode = *plan_mode;
                 cells.push(Box::new(UserMessageCell {
                     text: text.clone(),
                     plan_mode: *plan_mode,
                     mentions: mentions.clone(),
+                    pending: pending_interject.is_some(),
                 }));
                 i += 1;
             }
