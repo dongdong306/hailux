@@ -211,9 +211,18 @@ impl App {
                 } else {
                     let raw = self.input.text().to_string();
                     let input = self.expand_pending_pastes(&raw);
-                    let mut attachments = self.take_mention_images(&input);
+                    let mention_images = self.take_mention_images(&input);
                     let (input, mention_display) = self.expand_file_mentions(&input);
-                    attachments.extend(self.take_pending_images());
+                    let (input, placeholder_images) = super::types::normalize_image_placeholders(
+                        &input,
+                        std::mem::take(&mut self.pending_images),
+                    );
+                    // Placeholder images first so `[Image N]` is the Nth image
+                    // part the model receives; mention images follow, tied to
+                    // the text by their `@path`
+                    let mut attachments: Vec<crate::agent::media::Attachment> =
+                        placeholder_images.into_iter().map(|(_, att)| att).collect();
+                    attachments.extend(mention_images);
                     if !input.trim().is_empty() || !attachments.is_empty() {
                         self.cmd_suggestion.show = false;
                         let _ = self.events.0.try_send(AppEvent::UserSubmit {
@@ -557,7 +566,13 @@ impl App {
         let input = self.expand_pending_pastes(&raw);
         let mention_images = self.take_mention_images(&input);
         let (text, mention_display) = self.expand_file_mentions(&input);
-        let images = std::mem::take(&mut self.pending_images);
+        // Renumbered here so the queued item is self-consistent: `text` and
+        // `images` stay aligned through the queue strip, the edit-restore path
+        // and `all_attachments()` on drain
+        let (text, images) = super::types::normalize_image_placeholders(
+            &text,
+            std::mem::take(&mut self.pending_images),
+        );
         if text.trim().is_empty() && images.is_empty() && mention_images.is_empty() {
             return;
         }

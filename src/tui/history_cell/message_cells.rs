@@ -7,7 +7,8 @@ use crate::tui::event::TaskStatus;
 use crate::tui::markdown;
 
 use super::{
-    CHAT_FG, CHAT_FILE_MENTION, HistoryCell, PLAN_BADGE, SENDING_TAG, finish_hasher, wrap_text,
+    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, HistoryCell, PLAN_BADGE, SENDING_TAG, finish_hasher,
+    wrap_text,
 };
 
 /// Session header card: rounded border showing model name and working directory
@@ -83,37 +84,65 @@ impl HistoryCell for SessionHeaderCell {
     }
 }
 
-/// User message: "> " prefix + white text; mention ranges rendered with mention highlight
+/// User message: "> " prefix + white text; mention and image-placeholder
+/// ranges rendered in their highlight colors
 pub(crate) struct UserMessageCell {
     pub text: String,
     pub plan_mode: bool,
     pub mentions: Vec<std::ops::Range<usize>>,
+    /// Byte ranges of `[Image N]` placeholders — the text is the only
+    /// positional record of attachments (see `locate_image_placeholders`)
+    pub images: Vec<std::ops::Range<usize>>,
     /// Optimistic interjection bubble not yet confirmed by the echo:
     /// dimmed text plus a trailing [发送中] marker line
     pub pending: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Highlight {
+    Mention,
+    Image,
+}
+
+impl Highlight {
+    fn color(self) -> Color {
+        match self {
+            Highlight::Mention => CHAT_FILE_MENTION,
+            Highlight::Image => CHAT_IMAGE,
+        }
+    }
+}
+
 impl UserMessageCell {
-    fn in_mention(&self, off: usize) -> bool {
-        self.mentions.iter().any(|r| off >= r.start && off < r.end)
+    fn highlight_at(&self, off: usize) -> Option<Highlight> {
+        let within = |ranges: &[std::ops::Range<usize>]| {
+            ranges.iter().any(|r| off >= r.start && off < r.end)
+        };
+        if within(&self.mentions) {
+            Some(Highlight::Mention)
+        } else if within(&self.images) {
+            Some(Highlight::Image)
+        } else {
+            None
+        }
     }
 
-    fn wrap_with_mentions(&self, max_width: u16) -> Vec<Vec<(&str, bool)>> {
-        let mut lines: Vec<Vec<(&str, bool)>> = vec![Vec::new()];
+    fn wrap_with_highlights(&self, max_width: u16) -> Vec<Vec<(&str, Option<Highlight>)>> {
+        let mut lines: Vec<Vec<(&str, Option<Highlight>)>> = vec![Vec::new()];
         let mut cur_w: u16 = 0;
         let mut chunk_start = 0usize;
-        let mut chunk_mention = self.in_mention(0);
+        let mut chunk_highlight = self.highlight_at(0);
         for (off, ch) in self.text.char_indices() {
-            let mention = self.in_mention(off);
+            let highlight = self.highlight_at(off);
             let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
             let wrap = cur_w + ch_w > max_width && cur_w > 0;
-            if mention != chunk_mention || wrap {
+            if highlight != chunk_highlight || wrap {
                 lines
                     .last_mut()
                     .expect("至少存在一行")
-                    .push((&self.text[chunk_start..off], chunk_mention));
+                    .push((&self.text[chunk_start..off], chunk_highlight));
                 chunk_start = off;
-                chunk_mention = mention;
+                chunk_highlight = highlight;
             }
             if wrap {
                 lines.push(Vec::new());
@@ -125,7 +154,7 @@ impl UserMessageCell {
             lines
                 .last_mut()
                 .expect("至少存在一行")
-                .push((&self.text[chunk_start..], chunk_mention));
+                .push((&self.text[chunk_start..], chunk_highlight));
         }
         lines
     }
@@ -137,6 +166,7 @@ impl HistoryCell for UserMessageCell {
         self.text.hash(&mut h);
         self.plan_mode.hash(&mut h);
         self.mentions.hash(&mut h);
+        self.images.hash(&mut h);
         self.pending.hash(&mut h);
         finish_hasher(h)
     }
@@ -147,33 +177,28 @@ impl HistoryCell for UserMessageCell {
         let content_w = width.saturating_sub(prefix_w);
 
         let bar_color = if self.plan_mode { PLAN_BADGE } else { CHAT_FG };
-        // Pending bubbles read as "not yet delivered": dim instead of bold
-        let (prefix_style, text_style) = if self.pending {
-            (
-                Style::default().fg(bar_color).add_modifier(Modifier::DIM),
-                Style::default().fg(CHAT_FG).add_modifier(Modifier::DIM),
-            )
+        // Pending bubbles read as "not yet delivered": dim instead of bold,
+        // highlighted spans included
+        let emphasis = if self.pending {
+            Modifier::DIM
         } else {
-            (
-                Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
-                Style::default().fg(CHAT_FG).add_modifier(Modifier::BOLD),
-            )
+            Modifier::BOLD
         };
+        let prefix_style = Style::default().fg(bar_color).add_modifier(emphasis);
+        let text_style = Style::default().fg(CHAT_FG).add_modifier(emphasis);
 
         let mut lines = Vec::new();
-        for (i, chunks) in self.wrap_with_mentions(content_w).into_iter().enumerate() {
+        for (i, chunks) in self.wrap_with_highlights(content_w).into_iter().enumerate() {
             let mut spans = Vec::new();
             if i == 0 {
                 spans.push(Span::styled(prefix.to_string(), prefix_style));
             } else {
                 spans.push(Span::raw("  "));
             }
-            for (chunk, mention) in chunks {
-                let fg = if mention { CHAT_FILE_MENTION } else { CHAT_FG };
-                let style = if mention {
-                    Style::default().fg(fg).add_modifier(Modifier::BOLD)
-                } else {
-                    text_style
+            for (chunk, highlight) in chunks {
+                let style = match highlight {
+                    Some(h) => Style::default().fg(h.color()).add_modifier(emphasis),
+                    None => text_style,
                 };
                 spans.push(Span::styled(chunk.to_string(), style));
             }

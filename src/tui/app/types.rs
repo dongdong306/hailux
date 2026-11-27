@@ -227,6 +227,91 @@ pub(crate) fn rewrite_mentions(
     (out, spans)
 }
 
+/// Byte ranges of image placeholders (`[Image N]`, optionally suffixed with
+/// the ` #M` dedupe marker from `next_image_placeholder`) in text order.
+///
+/// The placeholder text is the only positional record of an attachment: it
+/// survives into storage verbatim while the `attachments` column carries no
+/// index. History highlighting and the pre-send renumbering both scan these
+/// tokens, so they must agree on the shape.
+pub(crate) fn locate_image_placeholders(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut hits = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("[Image ") {
+        let start = from + pos;
+        match image_placeholder_len(&text[start..]) {
+            Some(len) => {
+                hits.push(start..start + len);
+                from = start + len;
+            }
+            None => from = start + "[Image ".len(),
+        }
+    }
+    hits
+}
+
+/// Byte length of an image placeholder at the start of `s`, if any.
+fn image_placeholder_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("[Image ")?;
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = rest[digits..].strip_prefix(']')?;
+    let mut len = s.len() - rest.len();
+    if let Some(suffix) = rest.strip_prefix(" #") {
+        let more = suffix.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if more > 0 {
+            len += 2 + more;
+        }
+    }
+    Some(len)
+}
+
+/// Renumbers image placeholders in text order (`[Image 1]`, `[Image 2]`, ...
+/// the ` #M` dedupe suffix is dropped) and reorders `images` to match, so the
+/// Nth placeholder is the Nth image part the model receives. Callers append
+/// mention images after the returned list. A placeholder without a matching
+/// entry (hand-typed) stays verbatim and consumes no number; an attachment
+/// whose placeholder is gone still ships, trailing the referenced ones under
+/// its original label. Labels are unique only among the matched entries, and
+/// because orphans trail, a second pass over the same text (queue edit →
+/// restore → re-enqueue) resolves to the identical list.
+pub(crate) fn normalize_image_placeholders(
+    text: &str,
+    images: Vec<(String, crate::agent::media::Attachment)>,
+) -> (String, Vec<(String, crate::agent::media::Attachment)>) {
+    let hits = locate_image_placeholders(text);
+    if hits.is_empty() {
+        return (text.to_string(), images);
+    }
+    let mut slots: Vec<Option<(String, crate::agent::media::Attachment)>> =
+        images.into_iter().map(Some).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut ordered = Vec::with_capacity(slots.len());
+    let mut last = 0;
+    for h in &hits {
+        out.push_str(&text[last..h.start]);
+        let token = &text[h.clone()];
+        let matched = slots
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(ph, _)| ph.trim() == token))
+            .and_then(|slot| slot.take());
+        match matched {
+            Some((_, att)) => {
+                let label = format!("[Image {}]", ordered.len() + 1);
+                out.push_str(&label);
+                ordered.push((format!("{label} "), att));
+            }
+            None => out.push_str(token),
+        }
+        last = h.end;
+    }
+    out.push_str(&text[last..]);
+    ordered.extend(slots.into_iter().flatten());
+    (out, ordered)
+}
+
 pub(crate) fn byte_range_to_char_range(
     text: &str,
     range: &std::ops::Range<usize>,
@@ -260,7 +345,88 @@ pub struct AppSharedState {
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_mentions;
+    use super::{locate_image_placeholders, normalize_image_placeholders, rewrite_mentions};
+    use crate::agent::media::Attachment;
+
+    fn img(tag: u8) -> Attachment {
+        Attachment::from_bytes("image/png", &[0x89, b'P', tag])
+    }
+
+    #[test]
+    fn locate_image_placeholders_matches_numbered_and_suffixed_tokens() {
+        let text = "a [Image 1] b [Image 2] #2 c [Image x] [Image] [Image 3]d [Image 4] #x";
+        let tokens: Vec<&str> = locate_image_placeholders(text)
+            .iter()
+            .map(|r| &text[r.clone()])
+            .collect();
+        assert_eq!(
+            tokens,
+            vec!["[Image 1]", "[Image 2] #2", "[Image 3]", "[Image 4]"]
+        );
+    }
+
+    #[test]
+    fn normalize_image_placeholders_renumbers_in_text_order() {
+        let (a, b, c) = (img(1), img(2), img(3));
+        let images = vec![
+            ("[Image 1] ".to_string(), a.clone()),
+            ("[Image 3] ".to_string(), b.clone()),
+            ("[Image 3] #2 ".to_string(), c.clone()),
+        ];
+        let (out, ordered) =
+            normalize_image_placeholders("[Image 3] #2 看 [Image 1] 和 [Image 3]", images);
+        assert_eq!(out, "[Image 1] 看 [Image 2] 和 [Image 3]");
+        let labels: Vec<&str> = ordered.iter().map(|(ph, _)| ph.as_str()).collect();
+        assert_eq!(labels, vec!["[Image 1] ", "[Image 2] ", "[Image 3] "]);
+        let urls: Vec<&str> = ordered.iter().map(|(_, x)| x.data_url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                c.data_url.as_str(),
+                a.data_url.as_str(),
+                b.data_url.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_image_placeholders_keeps_hand_typed_and_orphans() {
+        let images = || vec![("[Image 2] ".to_string(), img(1))];
+        let (out, ordered) = normalize_image_placeholders("[Image 1] 手打 vs [Image 2]", images());
+        // Hand-typed `[Image 1]` has no attachment: verbatim, consumes no number
+        assert_eq!(out, "[Image 1] 手打 vs [Image 1]");
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].0, "[Image 1] ");
+
+        let (out, ordered) = normalize_image_placeholders("没有占位符", images());
+        assert_eq!(out, "没有占位符");
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].0, "[Image 2] ");
+    }
+
+    #[test]
+    fn normalize_image_placeholders_second_pass_is_stable_with_orphans() {
+        // `[Image 1]`'s placeholder was deleted; `a` becomes an orphan whose
+        // label collides with the relabelled `b`
+        let (a, b) = (img(1), img(2));
+        let images = vec![
+            ("[Image 1] ".to_string(), a.clone()),
+            ("[Image 2] ".to_string(), b.clone()),
+        ];
+        let (out, ordered) = normalize_image_placeholders("[Image 2] 看", images);
+        assert_eq!(out, "[Image 1] 看");
+        let labels: Vec<&str> = ordered.iter().map(|(ph, _)| ph.as_str()).collect();
+        assert_eq!(labels, vec!["[Image 1] ", "[Image 1] "]);
+        let urls: Vec<String> = ordered.iter().map(|(_, x)| x.data_url.clone()).collect();
+        assert_eq!(urls, vec![b.data_url.clone(), a.data_url.clone()]);
+
+        // Queue edit → restore → re-enqueue runs the pass again on its own
+        // output: the matched entry wins over the trailing orphan
+        let (out2, ordered2) = normalize_image_placeholders(&out, ordered);
+        assert_eq!(out2, out);
+        let urls2: Vec<String> = ordered2.iter().map(|(_, x)| x.data_url.clone()).collect();
+        assert_eq!(urls2, urls);
+    }
 
     #[test]
     fn queued_item_all_attachments_merges_placeholder_and_inline() {
