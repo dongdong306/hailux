@@ -1,3 +1,12 @@
+//! Tool layer: the `Tool` trait, `ToolRegistry` (converts tools into OpenAI
+//! function-calling schemas) and shared path/permission helpers, plus one
+//! module per builtin tool (`shell`, `read`, `edit`, `write`, `grep`, `glob`,
+//! `web_fetch`, `todo`, `question`) and the diff renderer shared by edit/write.
+//! `allowed_in_plan_mode()` gates write tools; `execute_async_with_display()`
+//! also returns optional UI display data (e.g. diff hunks) precomputed for
+//! the TUI and the Web. Every tool reports its permission requests through
+//! `extract_permission` (ordered — see `permission/mod.rs`).
+
 use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
 use serde_json::Value;
 use std::collections::HashMap;

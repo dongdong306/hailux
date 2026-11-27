@@ -1,3 +1,24 @@
+//! SQLite chat history at `~/.hailux/db/chat.db`, split by data domain:
+//! `sessions.rs` / `messages.rs` / `usage.rs` (CRUD), `models.rs` (DTOs),
+//! `convert.rs` (OpenAI ↔ storage mapping, `runtime_meta`), migrations below.
+//!
+//! Schema changes are new files in `migrations/*.sql` applied through
+//! `sqlx::migrate!` — never edit a shipped migration (checksums).
+//! `ChatStorage::new` records a failed migration in `migration_error` instead
+//! of erroring; `lib.rs::ensure_storage_ok` turns it into a startup abort
+//! suggesting `hailux --rebuild-db`.
+//!
+//! The file DB runs WAL with a pool sized for parallel web readers; writes
+//! serialize through SQLite's single writer (busy_timeout). In-memory test
+//! pools stay at `max_connections(1)` — `:memory:` is per-connection.
+//! `backup_db_file` snapshots via `VACUUM INTO` with a checkpoint+copy
+//! fallback.
+//!
+//! Subsessions (parent/child rows) back subagent isolation. Compaction marks
+//! rows `compacted = 1` (never deletes) and stores the summary on the
+//! session; every query that rebuilds the model context must filter
+//! `compacted = 0`.
+
 use chrono::Local;
 use color_eyre::Result;
 use sqlx::SqlitePool;

@@ -1,3 +1,8 @@
+//! Self-update from GitHub releases: downloads the platform asset, verifies it
+//! against the sibling `.sha256` asset when one exists (otherwise the download
+//! is applied with a warning), and swaps the executable — on Windows via a
+//! `.old` file that the next startup cleans up.
+
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use serde::Deserialize;

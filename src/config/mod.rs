@@ -1,3 +1,21 @@
+//! Model/provider configuration in `~/.hailux/config.toml`.
+//!
+//! Split: this file (`Config`, load/resolve), `providers.rs` (built-in provider
+//! table: id / name / base_url / `native_reasoning` only — no hardcoded
+//! models), `types.rs` (TOML structs), `toml_serde.rs` (serialization +
+//! atomic save), `model_discovery.rs` (`GET {base_url}/models`, cached in
+//! `~/.hailux/models.json`).
+//!
+//! The visible model list is exactly the provider's model table and
+//! `resolve()` is table-driven — an unlisted model cannot be used. `/models`
+//! results are only a hint layer feeding the pick dialogs (TUI: `R` in the
+//! model picker and the setup flow; web: `POST /api/models/discover` +
+//! `POST /api/models/apply-discovered`); a fetch never switches the main
+//! model and already-present rows win.
+//!
+//! Also holds `compact_threshold`, `[retry]`, `reasoning_effort` and
+//! `[session]` (`max_concurrent_runs` — the web's global run cap).
+
 use async_openai::config::OpenAIConfig;
 use color_eyre::{Result, eyre::Context, eyre::ContextCompat};
 use serde::Deserialize;

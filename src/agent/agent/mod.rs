@@ -1,3 +1,28 @@
+//! The agent core, split by data flow: this file holds the `Agent` (context,
+//! compaction, the `chat_stream` entry), `stream.rs` the streaming loop
+//! (`AgentStreamState`: tool-call rounds, cancellation, interjection drain),
+//! `dispatch.rs` tool-call dispatch with ordered permission evaluation, and
+//! `messages.rs` pure message construction/sanitizing.
+//!
+//! Transient `<system-reminder>` blocks on user messages (plan mode, `@skill:`
+//! mentions, the previous run's failure) are appended to the in-memory
+//! message and emitted as `PersistUserReminder` in the same order at both
+//! entry points (`chat_stream` here, `drain_interjections` in `stream.rs`);
+//! storage replays `runtime_meta.system_reminder`, so a rebuilt context is
+//! byte-identical (prompt-cache stable).
+//!
+//! Plan mode: `plan_context` records that the latest user entry carries the
+//! plan reminder, so the first message after leaving plan mode gets an exit
+//! reminder that countermands the historical ones; it is restored from the
+//! last active user row's `runtime_meta.plan_mode` on rebuild
+//! (`storage::stored_plan_mode`). Compaction drops those rows from the
+//! context, so no exit reminder is owed afterwards.
+//!
+//! After a run, `sync_messages` swaps the final streamed list (tool results
+//! included) back in; `apply_compaction` replaces the context with the summary
+//! message (`request_compaction` drives it on a cloned list, so the stored
+//! context is only swapped by the caller's decision).
+
 use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;

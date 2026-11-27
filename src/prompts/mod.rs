@@ -1,3 +1,10 @@
+//! System prompt and tool-description templates (`include_str!`).
+//! `build_system_prompt()` is the only assembler — base prompt + working
+//! directory + skills summary + AGENTS.md instructions + subagents summary —
+//! and every session layer goes through it; never hand-assemble the prompt
+//! elsewhere. `system.txt` is English; the shell description is selected per
+//! platform via `cfg`.
+
 use std::path::{Path, PathBuf};
 
 use crate::agent::agents_md;
