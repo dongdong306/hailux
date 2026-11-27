@@ -13,6 +13,7 @@ fn user_message_cell_pending_marks_sending() {
         text: "hi".into(),
         plan_mode: false,
         mentions: vec![],
+        images: vec![],
         pending: true,
     };
     let pending_key = cell.cache_key();
@@ -25,6 +26,73 @@ fn user_message_cell_pending_marks_sending() {
         ..cell
     };
     assert_ne!(pending_key, plain.cache_key());
+}
+
+#[test]
+fn user_message_cell_colors_image_placeholders_and_mentions() {
+    use super::{CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE};
+    let text = "看 [Image 1] 与 @src/a.rs 再看 [Image 2] #2".to_string();
+    let mention_at = text.find("@src/a.rs").unwrap();
+    let mentions = std::iter::once(mention_at..mention_at + "@src/a.rs".len()).collect::<Vec<_>>();
+    let images = super::super::app::types::locate_image_placeholders(&text);
+    let cell = UserMessageCell {
+        text,
+        plan_mode: false,
+        mentions,
+        images,
+        pending: false,
+    };
+    let lines = cell.display_lines(80);
+    assert_eq!(lines.len(), 1);
+    let fgs: Vec<(String, Option<ratatui::style::Color>)> = lines[0]
+        .spans
+        .iter()
+        .map(|s| (s.content.to_string(), s.style.fg))
+        .collect();
+    assert_eq!(
+        fgs,
+        vec![
+            ("> ".into(), Some(CHAT_FG)),
+            ("看 ".into(), Some(CHAT_FG)),
+            ("[Image 1]".into(), Some(CHAT_IMAGE)),
+            (" 与 ".into(), Some(CHAT_FG)),
+            ("@src/a.rs".into(), Some(CHAT_FILE_MENTION)),
+            (" 再看 ".into(), Some(CHAT_FG)),
+            ("[Image 2] #2".into(), Some(CHAT_IMAGE)),
+        ]
+    );
+    // Image ranges participate in the render cache key
+    let keyed = cell.cache_key();
+    let no_images = UserMessageCell {
+        images: vec![],
+        ..cell
+    };
+    assert_ne!(keyed, no_images.cache_key());
+}
+
+#[test]
+fn user_message_cell_pending_dims_highlighted_spans() {
+    use super::{CHAT_FILE_MENTION, CHAT_IMAGE};
+    use ratatui::style::Modifier;
+    let cell = UserMessageCell {
+        text: "[Image 1] @a.rs".into(),
+        plan_mode: false,
+        mentions: vec![10..15],
+        images: vec![0..9],
+        pending: true,
+    };
+    let lines = cell.display_lines(40);
+    let highlighted: Vec<_> = lines[0]
+        .spans
+        .iter()
+        .filter(|s| s.style.fg == Some(CHAT_IMAGE) || s.style.fg == Some(CHAT_FILE_MENTION))
+        .collect();
+    assert_eq!(highlighted.len(), 2);
+    assert!(
+        highlighted
+            .iter()
+            .all(|s| s.style.add_modifier.contains(Modifier::DIM))
+    );
 }
 
 #[test]

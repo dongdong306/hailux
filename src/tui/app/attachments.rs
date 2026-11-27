@@ -114,10 +114,6 @@ impl App {
         }
     }
 
-    pub(super) fn take_pending_images(&mut self) -> Vec<crate::agent::media::Attachment> {
-        self.pending_images.drain(..).map(|(_, att)| att).collect()
-    }
-
     pub(super) fn take_mention_images(&self, text: &str) -> Vec<crate::agent::media::Attachment> {
         let mut images = Vec::new();
         for (display, abs) in &self.file_picker.pending_mentions {

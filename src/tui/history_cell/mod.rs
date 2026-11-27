@@ -161,6 +161,7 @@ pub(crate) fn messages_to_cells(
                     text: text.clone(),
                     plan_mode: *plan_mode,
                     mentions: mentions.clone(),
+                    images: super::app::types::locate_image_placeholders(text),
                     pending: pending_interject.is_some(),
                 }));
                 i += 1;
