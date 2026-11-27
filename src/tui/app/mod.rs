@@ -1,3 +1,20 @@
+//! Application state machine: owns the Agent, the message list, the
+//! interjection queue and the overlays, and drains `AppEvent`s in the main
+//! loop.
+//!
+//! - `mod.rs` — the loop and shared state; `app_render.rs` — frame assembly
+//!   (the question panel is given the input slot's rect; its height is
+//!   content-driven and clamped, with keep-selected-visible windowing)
+//! - `chat_events.rs` — `CoreEvent` consumption (persistence, interjection
+//!   echo, mention metadata, commands); `chat_input.rs` — key handling, the
+//!   `@` picker, slash completion, the submit / interject paths
+//! - `paste.rs` — PasteBurst, the timing-based paste detector (platform
+//!   constants; verify changes with the TUI running); `attachments.rs` —
+//!   image attach helpers
+//! - `session_ops.rs` — session switching, history rebuild, share;
+//!   `overlay/` — model / effort / setup / skills / stats / mcp / tasks
+//!   overlays; `types.rs` — `AppState`, `Message`, queue item types
+
 mod app_render;
 mod attachments;
 mod chat_events;

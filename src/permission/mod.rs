@@ -1,3 +1,25 @@
+//! Permission engine: rules, precedence and the request protocol every tool
+//! follows. Submodules: `shell_scan.rs` (best-effort static gating of shell
+//! commands), `shell_readonly.rs` (plan-mode gate), `shell_arity.rs` (command
+//! arity for path detection).
+//!
+//! Rule sources, highest first: session rules > `[permission.*]` config >
+//! builtin defaults (`default_rules`: in-workdir allowed, `external_directory`
+//! / `.env` reads / `mcp` ask). A session "always" answer persists under the
+//! **request's** permission category, not the tool's. `read` requests carry
+//! absolute-path patterns so `.env` rules match through `wildcard_match`
+//! (separator-normalized, Windows case-insensitive, `*`/`?` wildcards).
+//!
+//! `Tool::extract_permission` returns an **ordered** list —
+//! `agent/agent/dispatch.rs::evaluate_permission_requests` walks it in order
+//! (Deny short-circuits, the first Ask dialogs, `Once` covers only that
+//! request). The shell tool puts its command-rule request before
+//! `external_directory` so a `deny` rule wins without a dialog. New tools
+//! must issue `external_directory` for paths resolving outside the work dir
+//! (`read`/`edit`/`write`/`grep`/`glob` path args, shell `workdir`) and a
+//! `read` request for env-gated files (`is_env_gated_file_name` — grep's
+//! directory scan honors the same gate).
+
 pub mod shell_arity;
 pub mod shell_readonly;
 pub mod shell_scan;
