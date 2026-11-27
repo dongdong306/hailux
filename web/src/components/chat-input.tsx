@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  AtSign,
   ChevronDown,
   ClipboardList,
   ListPlus,
   Loader2,
   MessageCircle,
   Pencil,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -17,6 +19,15 @@ import { anyDialogOpen, useApp } from "../store/app-store";
 import type { ChatAttachment, ChatMention, CommandInfo } from "../runtime/types";
 import type { DeferredSettingAction } from "../store/types";
 import { cn } from "../lib/utils";
+import {
+  rankSkills,
+  skillEntryAvailable,
+  skillEntryVisible,
+  skillMentionQuery,
+  skillMentionRanges,
+  type MentionCandidate,
+  type MentionKind,
+} from "../lib/mentions";
 import { MentionIcon } from "./mention-icon";
 import { ModelEffortMenu } from "./model-effort-menu";
 
@@ -77,7 +88,7 @@ function parseSettingAction(
 
 interface MentionState {
   query: string;
-  results: string[];
+  results: MentionCandidate[];
   selected: number;
   loading: boolean;
 }
@@ -85,14 +96,20 @@ interface MentionState {
 interface MentionRange {
   start: number;
   end: number;
+  kind: MentionKind;
 }
 
-function computeMentionRanges(value: string, tokens: Set<string>): MentionRange[] {
+/** File candidates per query (an empty `@` lists a few more); skills have their own cap */
+const FILE_MENTION_LIMIT = 15;
+const FILE_MENTION_LIMIT_EMPTY = 20;
+const SKILL_MENTION_LIMIT = 15;
+
+function computeMentionRanges(value: string, tokens: Map<string, MentionKind>): MentionRange[] {
   const ranges: MentionRange[] = [];
-  for (const token of tokens) {
+  for (const [token, kind] of tokens) {
     let idx = value.indexOf(token);
     while (idx !== -1) {
-      ranges.push({ start: idx, end: idx + token.length });
+      ranges.push({ start: idx, end: idx + token.length, kind });
       idx = value.indexOf(token, idx + token.length);
     }
   }
@@ -133,7 +150,8 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
   const mentionDismissed = useRef<string | null>(null);
   const slashDismissed = useRef<string | null>(null);
   const pendingMentions = useRef(new Map<string, string>());
-  const mentionTokens = useRef(new Set<string>());
+  /** Element text (`@… `) → kind, for the chip layer; skill chips get their own icon/color */
+  const mentionTokens = useRef(new Map<string, MentionKind>());
   const [mentionRanges, setMentionRanges] = useState<MentionRange[]>([]);
   const [mentionScrollTop, setMentionScrollTop] = useState(0);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -180,14 +198,14 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
   };
 
   const mentionSegments = useMemo(() => {
-    const segs: Array<{ key: string; text: string; mention: boolean }> = [];
+    const segs: Array<{ key: string; text: string; mention: boolean; kind?: MentionKind }> = [];
     let pos = 0;
     for (const r of mentionRanges) {
       if (r.start > pos)
         segs.push({ key: `p${pos}`, text: text.slice(pos, r.start), mention: false });
       const body = text.slice(r.start, r.end);
       const chip = body.endsWith(" ") ? body.slice(0, -1) : body;
-      segs.push({ key: `m${r.start}`, text: chip, mention: true });
+      segs.push({ key: `m${r.start}`, text: chip, mention: true, kind: r.kind });
       if (body.length > chip.length)
         segs.push({ key: `t${r.start}`, text: " ", mention: false });
       pos = r.end;
@@ -257,68 +275,161 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
       ?.scrollIntoView({ block: "nearest" });
   }, [slash?.selected]);
 
-  const closeMention = () => {
+  const stopMentionSearch = () => {
     if (mentionTimer.current !== null) {
       window.clearTimeout(mentionTimer.current);
       mentionTimer.current = null;
     }
     mentionAbort.current?.abort();
     mentionAbort.current = null;
+  };
+
+  const closeMention = () => {
+    stopMentionSearch();
     setMention(null);
   };
 
+  // File mode: the pinned `skill:` entry row shows at once, directory hits
+  // join after the debounce (a stale response never overwrites a newer query)
   const scheduleMentionSearch = (query: string) => {
-    if (mentionTimer.current !== null) window.clearTimeout(mentionTimer.current);
-    mentionAbort.current?.abort();
-    setMention((m) =>
-      m
-        ? { ...m, query, loading: true }
-        : { query, results: [], selected: 0, loading: true },
+    stopMentionSearch();
+    const { skills, skillsLoadedAt } = useApp.getState();
+    const entry: MentionCandidate[] =
+      skillEntryVisible(query) &&
+      skillEntryAvailable(skills, skillsLoadedAt !== null)
+        ? [{ kind: "entry", value: "skill:", label: "skill:" }]
+        : [];
+    // Previous file hits stay visible across the debounce; the entry row
+    // follows the query instantly and skill rows (left over from skill mode)
+    // are dropped — both are replaced before the directory walk lands
+    setMention((m) => ({
+      query,
+      results: [...entry, ...(m?.results ?? []).filter((r) => r.kind === "file")],
+      selected: 0,
+      loading: true,
+    }));
+    mentionTimer.current = window.setTimeout(
+      async () => {
+        const ctrl = new AbortController();
+        mentionAbort.current = ctrl;
+        try {
+          const workDir = useApp.getState().workDir;
+          const params = new URLSearchParams({ q: query });
+          if (workDir) params.set("work_dir", workDir);
+          const resp = await fetch(`/api/files?${params}`, {
+            signal: ctrl.signal,
+          });
+          if (!resp.ok) return;
+          const files = (await resp.json()) as string[];
+          const fileLimit = Math.max(
+            0,
+            (query ? FILE_MENTION_LIMIT : FILE_MENTION_LIMIT_EMPTY) - entry.length,
+          );
+          const results: MentionCandidate[] = [
+            ...entry,
+            ...files.slice(0, fileLimit).map((rel) => ({
+              kind: "file" as const,
+              value: rel,
+              label: rel,
+            })),
+          ];
+          setMention((m) =>
+            m && m.query === query
+              ? results.length > 0
+                ? { query, results, selected: 0, loading: false }
+                : null
+              : m,
+          );
+        } catch {
+          // Aborted/stale mention search — the next keystroke reschedules
+        }
+      },
+      120,
     );
-    mentionTimer.current = window.setTimeout(async () => {
-      const ctrl = new AbortController();
-      mentionAbort.current = ctrl;
-      try {
-        const workDir = useApp.getState().workDir;
-        const params = new URLSearchParams({ q: query });
-        if (workDir) params.set("work_dir", workDir);
-        const resp = await fetch(`/api/files?${params}`, {
-          signal: ctrl.signal,
-        });
-        if (!resp.ok) return;
-        const files = (await resp.json()) as string[];
-        setMention((m) =>
-          m && m.query === query
-            ? files.length > 0
-              ? { query, results: files.slice(0, 20), selected: 0, loading: false }
-              : null
-            : m,
-        );
-      } catch {
-        // Aborted/stale mention search — the next keystroke reschedules
-      }
-    }, 120);
   };
 
-  const applyMention = (rel: string) => {
+  // Skill mode: a local filter over the store's skills (loaded lazily — the
+  // picker never needs the skills panel); no directory walk
+  const openSkillPicker = (query: string, filter: string) => {
+    stopMentionSearch();
+    const build = (q: string, f: string): MentionState | null => {
+      const results = rankSkills(useApp.getState().skills, f, SKILL_MENTION_LIMIT);
+      return results.length > 0 ? { query: q, results, selected: 0, loading: false } : null;
+    };
+    setMention(build(query, filter));
+    // Skills may still be loading on the first `@skill:` — re-derive once
+    // they arrive, from the live input (the user may have typed on meanwhile)
+    void useApp
+      .getState()
+      .ensureSkillsLoaded()
+      .then((fetched) => {
+        if (!fetched) return;
+        const el = textareaRef.current;
+        if (!el) return;
+        const q = fileMentionQuery(el.value.slice(0, el.selectionStart ?? 0));
+        const f = q === null ? null : skillMentionQuery(q);
+        // An Esc that landed while the skills were loading still counts
+        if (q !== null && f !== null && `@${q}` !== mentionDismissed.current)
+          setMention(build(q, f));
+      });
+  };
+
+  /** Picker state for the text before the cursor (shared by typing and the post-load refresh) */
+  const updateMentionPicker = (beforeCursor: string) => {
+    const query = fileMentionQuery(beforeCursor);
+    if (query === null) {
+      closeMention();
+      return;
+    }
+    if (`@${query}` === mentionDismissed.current) return;
+    mentionDismissed.current = null;
+    const filter = skillMentionQuery(query);
+    if (filter !== null) {
+      openSkillPicker(query, filter);
+      return;
+    }
+    scheduleMentionSearch(query);
+  };
+
+  const applyMention = (candidate: MentionCandidate) => {
     const el = textareaRef.current;
     if (!el || !mention) return;
     const cursor = el.selectionStart ?? text.length;
     const before = text.slice(0, cursor);
     const atIdx = before.lastIndexOf("@");
     if (atIdx < 0) return;
-    const display = `@${rel}`;
-    const workDirRaw = useApp.getState().workDir.replace(/[\\/]+$/, "");
-    const sep =
-      workDirRaw.includes("\\") || /^[a-zA-Z]:[\\/]/.test(workDirRaw)
-        ? "\\"
-        : "/";
-    let abs = workDirRaw + sep + rel.replace(/\//g, sep);
-    if (sep === "\\") abs = abs.replace(/\//g, "\\");
-    pendingMentions.current.set(display, abs);
+    const head = text.slice(0, atIdx);
+    const tail = text.slice(cursor);
+    if (candidate.kind === "entry") {
+      // No trailing space: the picker query closes on whitespace, and the
+      // cursor must stay inside the query so skill mode opens right away
+      const inserted = "@skill:";
+      closeMention();
+      setTextWithRanges(head + inserted + tail);
+      requestAnimationFrame(() => {
+        el.focus();
+        const pos = atIdx + inserted.length;
+        el.selectionStart = el.selectionEnd = pos;
+        openSkillPicker("skill:", "");
+      });
+      return;
+    }
+    const display = `@${candidate.value}`;
+    if (candidate.kind === "skill") {
+      pendingMentions.current.set(display, candidate.value);
+    } else {
+      const workDirRaw = useApp.getState().workDir.replace(/[\\/]+$/, "");
+      const sep =
+        workDirRaw.includes("\\") || /^[a-zA-Z]:[\\/]/.test(workDirRaw)
+          ? "\\"
+          : "/";
+      let abs = workDirRaw + sep + candidate.value.replace(/\//g, sep);
+      if (sep === "\\") abs = abs.replace(/\//g, "\\");
+      pendingMentions.current.set(display, abs);
+    }
     const element = `${display} `;
-    mentionTokens.current.add(element);
-    setTextWithRanges(text.slice(0, atIdx) + element + text.slice(cursor));
+    mentionTokens.current.set(element, candidate.kind);
+    setTextWithRanges(head + element + tail);
     closeMention();
     requestAnimationFrame(() => {
       el.focus();
@@ -352,6 +463,7 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
     );
     for (const abs of ordered) {
       const token = `@${abs}`;
+      const kind: MentionKind = abs.startsWith("skill:") ? "skill" : "file";
       let from = 0;
       for (;;) {
         const idx = out.indexOf(token, from);
@@ -362,9 +474,20 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
         mentions.push({
           start: utf16ToCharIndex(out, idx),
           end: utf16ToCharIndex(out, from),
-          kind: "file",
+          kind,
         });
       }
+    }
+    // Hand-typed `@skill: <name>` tokens get the same metadata as
+    // picker-inserted ones (the backend parses the text either way)
+    for (const r of skillMentionRanges(out)) {
+      if (claimed.some(([s, e]) => r.start < e && r.end > s)) continue;
+      claimed.push([r.start, r.end]);
+      mentions.push({
+        start: utf16ToCharIndex(out, r.start),
+        end: utf16ToCharIndex(out, r.end),
+        kind: "skill",
+      });
     }
     mentions.sort((a, b) => a.start - b.start);
     pendingMentions.current.clear();
@@ -832,14 +955,14 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
           {mention && mention.results.length > 0 && (
             <div className="absolute bottom-full left-2 right-2 z-10 mb-2 overflow-hidden rounded-xl border border-border bg-background shadow-lg">
               <div ref={mentionListRef} className="max-h-60 overflow-y-auto overscroll-contain py-1">
-                {mention.results.map((rel, i) => (
+                {mention.results.map((c, i) => (
                   <button
-                    key={rel}
+                    key={`${c.kind}:${c.value}`}
                     type="button"
                     data-selected={i === mention.selected}
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      applyMention(rel);
+                      applyMention(c);
                     }}
                     className={cn(
                       "flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-sm",
@@ -848,8 +971,34 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
                         : "text-foreground/80 hover:bg-muted",
                     )}
                   >
-                    <MentionIcon rel={rel} />
-                    <span className="truncate font-mono text-xs">{rel}</span>
+                    {c.kind === "entry" ? (
+                      <>
+                        <AtSign className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="shrink-0 font-mono text-xs text-emerald-600 dark:text-emerald-400">
+                          skill:
+                        </span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          引用技能
+                        </span>
+                      </>
+                    ) : c.kind === "skill" ? (
+                      <>
+                        <Sparkles className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="shrink-0 font-mono text-xs">
+                          @skill: {c.label}
+                        </span>
+                        {c.description && (
+                          <span className="truncate text-xs text-muted-foreground">
+                            {c.description}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <MentionIcon rel={c.value} />
+                        <span className="truncate font-mono text-xs">{c.value}</span>
+                      </>
+                    )}
                   </button>
                 ))}
               </div>
@@ -920,14 +1069,7 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
                 }
                 setSlash(null);
                 slashDismissed.current = null;
-                const query = fileMentionQuery(beforeCursor);
-                if (query === null) {
-                  closeMention();
-                } else if (`@${query}` === mentionDismissed.current) {
-                                  } else {
-                  mentionDismissed.current = null;
-                  scheduleMentionSearch(query);
-                }
+                updateMentionPicker(beforeCursor);
               }}
               onPaste={(e) => {
                 setPastedAt(Date.now());
@@ -965,6 +1107,7 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
                     }
                     chipIdx++;
                     const range = mentionRanges[chipIdx];
+                    const isSkill = seg.kind === "skill";
                     const selected =
                       !!range &&
                       !!selRange &&
@@ -977,27 +1120,41 @@ export function ChatInput({ hidden = false }: { hidden?: boolean } = {}) {
                         key={seg.key}
                         data-mention-idx={i}
                         className={cn(
-                          "relative rounded-md text-blue-600 dark:text-blue-400",
+                          "relative rounded-md",
+                          isSkill
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-blue-600 dark:text-blue-400",
                           selected
-                            ? "bg-[color-mix(in_srgb,var(--color-blue-500)_15%,var(--background))]"
+                            ? isSkill
+                              ? "bg-[color-mix(in_srgb,var(--color-emerald-500)_15%,var(--background))]"
+                              : "bg-[color-mix(in_srgb,var(--color-blue-500)_15%,var(--background))]"
                             : "bg-background",
                         )}
                       >
                         {hoverIdx === i && (
                           <span
                             aria-hidden
-                            className="absolute -inset-x-1 -inset-y-0.5 rounded-md bg-blue-500/10 dark:bg-blue-400/10"
+                            className={cn(
+                              "absolute -inset-x-1 -inset-y-0.5 rounded-md",
+                              isSkill
+                                ? "bg-emerald-500/10 dark:bg-emerald-400/10"
+                                : "bg-blue-500/10 dark:bg-blue-400/10",
+                            )}
                           />
                         )}
                         <span aria-hidden className="relative rounded-md">
                           <span className="text-transparent">{seg.text[0]}</span>
                           {seg.text.slice(1)}
                         </span>
-                        <MentionIcon
-                          rel={seg.text.slice(1)}
-                          mono
-                          className="absolute -left-0.5 top-[3px] size-3.5"
-                        />
+                        {isSkill ? (
+                          <Sparkles className="absolute -left-0.5 top-[3px] size-3.5" />
+                        ) : (
+                          <MentionIcon
+                            rel={seg.text.slice(1)}
+                            mono
+                            className="absolute -left-0.5 top-[3px] size-3.5"
+                          />
+                        )}
                       </span>
                     );
                   });

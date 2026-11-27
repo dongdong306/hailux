@@ -194,6 +194,9 @@ export interface AppState {
   /** Main area view (skills/MCP are inline panels replacing the chat area) */
   activeView: ActiveView;
   skills: SkillEntry[];
+  /** When / for which work dir `skills` were last fetched (the `@skill:` picker refetches when stale or after a work-dir switch) */
+  skillsLoadedAt: number | null;
+  skillsLoadedFor: string | null;
   skillsError: string | null;
   mcpServers: McpServerEntry[];
   mcpError: string | null;
@@ -244,6 +247,8 @@ export interface AppState {
   loadCommands: () => Promise<void>;
   setView: (view: ActiveView) => void;
   reloadSkills: () => Promise<void>;
+  /** Load skills unless fresh (feeds the `@skill:` picker); resolves true when a fetch actually ran */
+  ensureSkillsLoaded: () => Promise<boolean>;
   createSkill: (input: {
     name: string;
     description: string;

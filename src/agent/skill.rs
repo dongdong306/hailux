@@ -3,8 +3,7 @@ use crate::agent::utils;
 use color_eyre::{Result, eyre::Context};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -12,6 +11,66 @@ use std::pin::Pin;
 const CONFIG_DIR_NAME: &str = ".hailux";
 const SKILL_DIR_NAME: &str = "skills";
 const SKILL_FILE_NAME: &str = "SKILL.md";
+const SKILL_MENTION_PREFIX: &str = "@skill:";
+
+/// Skill names a user message references explicitly as `@skill: <name>`.
+///
+/// The token text is the single source of truth (the display-only mention
+/// metadata is never read here): `@skill:` must sit at the start of the text
+/// or after whitespace, whitespace after the colon is optional, and the name
+/// is the following `[A-Za-z0-9_-]` run (the charset `valid_skill_name`
+/// allows). First-appearance order, deduplicated. Matching is
+/// case-sensitive — names are defined verbatim in the frontmatter.
+pub fn parse_skill_mentions(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(SKILL_MENTION_PREFIX) {
+        let at = from + pos;
+        from = at + SKILL_MENTION_PREFIX.len();
+        let at_boundary = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        if !at_boundary {
+            continue;
+        }
+        let rest = text[from..].trim_start();
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The `<system-reminder>` asking the model to load the skills a user
+/// message references (`@skill: <name>`), or None when no referenced name is
+/// a known skill — unknown names stay plain text and produce nothing.
+pub fn skill_mention_reminder(text: &str, known: &HashSet<String>) -> Option<String> {
+    let names: Vec<String> = parse_skill_mentions(text)
+        .into_iter()
+        .filter(|n| known.contains(n))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(crate::prompts::SKILL_MENTION_REMINDER.replace("{names}", &names.join(", ")))
+}
+
+/// Whether `@skill: <name>` can express this skill name at all: the mention
+/// grammar yields `[A-Za-z0-9_-]+` only, while a hand-written SKILL.md
+/// frontmatter may carry any non-empty name. Pickers skip the rest —
+/// selecting one would insert a token that parses as a different (or no)
+/// skill.
+pub fn is_mentionable_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
 
 /// Information about a discovered skill
 #[derive(Debug, Clone)]
@@ -473,6 +532,63 @@ mod tests {
     #[test]
     fn rejects_non_frontmatter() {
         assert!(parse_skill_md("# just a title\nbody").is_none());
+    }
+
+    #[test]
+    fn parse_skill_mentions_matches_boundary_and_name_rules() {
+        assert_eq!(
+            parse_skill_mentions("帮我把 @skill: pdf 转成表格"),
+            vec!["pdf"]
+        );
+        // Space after the colon is optional; first-appearance order; duplicates collapse
+        assert_eq!(
+            parse_skill_mentions("@skill:pdf then @skill: docx and again @skill: pdf"),
+            vec!["pdf", "docx"]
+        );
+        // The name ends at the first char outside the charset
+        assert_eq!(
+            parse_skill_mentions("@skill: pdf-review, please"),
+            vec!["pdf-review"]
+        );
+        assert_eq!(parse_skill_mentions("@skill: a_b9.md"), vec!["a_b9"]);
+    }
+
+    #[test]
+    fn parse_skill_mentions_rejects_non_boundary_and_bare_prefix() {
+        assert!(parse_skill_mentions("mail me at foo@skill: pdf").is_empty());
+        assert!(parse_skill_mentions("@skill:").is_empty());
+        assert!(parse_skill_mentions("@skill: 帮我").is_empty());
+        assert!(parse_skill_mentions("@skills: pdf").is_empty());
+        // The prefix is literal (case-sensitive), like the names
+        assert!(parse_skill_mentions("@Skill: pdf").is_empty());
+    }
+
+    #[test]
+    fn skill_mention_reminder_filters_unknown_names() {
+        let known: HashSet<String> = ["pdf".to_string(), "docx".to_string()]
+            .into_iter()
+            .collect();
+        let reminder = skill_mention_reminder("@skill: pdf @skill: nope", &known).unwrap();
+        assert!(reminder.starts_with("<system-reminder>"));
+        assert!(reminder.contains("skill(s) in this message: pdf."));
+        assert!(!reminder.contains("nope"));
+        assert!(skill_mention_reminder("@skill: nope", &known).is_none());
+        assert!(skill_mention_reminder("plain text", &known).is_none());
+    }
+
+    #[test]
+    fn is_mentionable_skill_name_matches_the_mention_grammar() {
+        assert!(is_mentionable_skill_name("code-review"));
+        assert!(is_mentionable_skill_name("a_b9"));
+        // Hand-written frontmatter names the grammar cannot express
+        assert!(!is_mentionable_skill_name(""));
+        assert!(!is_mentionable_skill_name("pdf.tool"));
+        assert!(!is_mentionable_skill_name("my skill"));
+        assert!(!is_mentionable_skill_name("代码审查"));
+        // Round trip: every mentionable name parses back out of its token
+        for name in ["code-review", "a_b9", "-x"] {
+            assert_eq!(parse_skill_mentions(&format!("@skill:{name}")), vec![name]);
+        }
     }
 
     #[test]

@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use super::attachments::read_image_attachment;
 use super::paste::{CharDecision, FlushResult};
-use super::types::Message;
+use super::types::{Message, PickerItem};
 use super::{App, EscClearedSnapshot};
+use crate::agent::skill::{SkillInfo, is_mentionable_skill_name};
 use crate::tui::command;
 use crate::tui::event::AppEvent;
 use crate::tui::input::ElementKind;
@@ -164,7 +165,7 @@ impl App {
                     return Ok(());
                 }
                 KeyCode::Tab => {
-                    self.select_file();
+                    self.select_mention();
                     return Ok(());
                 }
                 KeyCode::Enter => {
@@ -175,7 +176,7 @@ impl App {
                         || key.modifiers.contains(KeyModifiers::ALT)
                         || self.paste_burst.newline_should_insert(now);
                     if !want_newline {
-                        self.select_file();
+                        self.select_mention();
                         return Ok(());
                     }
                 }
@@ -650,19 +651,7 @@ impl App {
 
     pub(super) fn expand_file_mentions(&mut self, text: &str) -> (String, Vec<(String, String)>) {
         let pending = std::mem::take(&mut self.file_picker.pending_mentions);
-        if pending.is_empty() {
-            return (text.to_string(), Vec::new());
-        }
-        let mut result = text.to_string();
-        let mut display_map = Vec::with_capacity(pending.len());
-        for (display, abs) in &pending {
-            let abs_spaced = format!("{abs} ");
-            result = result.replace(&format!("{display} "), &abs_spaced);
-            result = result.replace(display, &abs_spaced);
-            let value = abs.strip_prefix('@').unwrap_or(abs);
-            display_map.push((value.to_string(), display[1..].to_string()));
-        }
-        (result, display_map)
+        expand_pending_mentions(text, &pending)
     }
 
     fn snapshot_elements(&self) -> Vec<String> {
@@ -815,21 +804,41 @@ impl App {
             self.file_picker.active = false;
             return;
         };
+        // Skill mode: no directory walk, only the discovered skills
+        if let Some(filter) = Self::skill_picker_query(query) {
+            let results: Vec<PickerItem> = rank_skills(&self.skills, filter)
+                .into_iter()
+                .take(PICKER_LIMIT)
+                .map(PickerItem::Skill)
+                .collect();
+            self.set_picker_results(results);
+            return;
+        }
+        // File mode: the pinned skill entry (while the query is a prefix of
+        // "skill:") plus directory hits filling the rest of the list
+        let limit = if query.is_empty() { 20 } else { PICKER_LIMIT };
+        let mut results: Vec<PickerItem> = (Self::skill_entry_visible(query)
+            && self.has_mentionable_skills())
+        .then_some(PickerItem::SkillEntry)
+        .into_iter()
+        .collect();
         if self.file_picker.cached.is_none() {
             self.file_picker.cached = Some(self.collect_paths());
         }
         let cached = self.file_picker.cached.as_ref().unwrap();
         let q_lower = query.to_lowercase();
-        let limit = if query.is_empty() { 20 } else { 15 };
-        let mut results = Vec::with_capacity(limit);
         for (path, lower) in cached {
             if query.is_empty() || lower.contains(&q_lower) {
-                results.push(path.clone());
+                results.push(PickerItem::File(path.clone()));
                 if results.len() >= limit {
                     break;
                 }
             }
         }
+        self.set_picker_results(results);
+    }
+
+    fn set_picker_results(&mut self, results: Vec<PickerItem>) {
         if results.is_empty() {
             self.file_picker.active = false;
         } else {
@@ -852,24 +861,71 @@ impl App {
         Some(query)
     }
 
-    fn select_file(&mut self) {
-        if let Some(abs_path) = self
+    /// Skill mode filter: what follows the `skill:` prefix of a picker query
+    /// (`file_picker_query` already guarantees it has no whitespace)
+    fn skill_picker_query(query: &str) -> Option<&str> {
+        query.strip_prefix("skill:")
+    }
+
+    /// The pinned skill entry is offered while the typed query is a prefix
+    /// of `skill:` (case-insensitive), so `@`, `@s`, `@sk` … all lead to it
+    fn skill_entry_visible(query: &str) -> bool {
+        "skill:".starts_with(&query.to_lowercase())
+    }
+
+    /// The pinned entry only makes sense when skill mode can list something
+    /// (names the `@skill:` grammar cannot express are skipped there)
+    fn has_mentionable_skills(&self) -> bool {
+        self.skills
+            .iter()
+            .any(|s| is_mentionable_skill_name(&s.name))
+    }
+
+    fn select_mention(&mut self) {
+        let Some(item) = self
             .file_picker
             .results
             .get(self.file_picker.selected)
             .cloned()
-        {
-            let is_dir = abs_path.ends_with(std::path::MAIN_SEPARATOR);
-            let mut rel_path = std::path::Path::new(&abs_path)
-                .strip_prefix(&self.work_dir)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| abs_path.clone());
-            if is_dir && !rel_path.ends_with(std::path::MAIN_SEPARATOR) {
-                rel_path.push(std::path::MAIN_SEPARATOR);
+        else {
+            self.file_picker.active = false;
+            return;
+        };
+        let before_cursor = self.input.text_before_cursor();
+        let Some(at_idx) = before_cursor.rfind('@') else {
+            self.file_picker.active = false;
+            return;
+        };
+        self.input.drain_raw(at_idx..self.input.cursor());
+        match item {
+            PickerItem::SkillEntry => {
+                // No trailing space: the picker query closes on whitespace,
+                // and the cursor must stay inside the query so the popup
+                // reopens in skill mode right away
+                self.input.insert_str("@skill:");
+                self.refresh_file_picker();
             }
-            let before_cursor = self.input.text_before_cursor();
-            if let Some(at_idx) = before_cursor.rfind('@') {
-                self.input.drain_raw(at_idx..self.input.cursor());
+            PickerItem::Skill(idx) => {
+                if let Some(skill) = self.skills.get(idx) {
+                    let display = format!("@skill: {}", skill.name);
+                    self.input
+                        .insert_element(&format!("{display} "), ElementKind::SkillMention);
+                    self.file_picker
+                        .pending_mentions
+                        .push((display.clone(), display));
+                }
+                self.file_picker.active = false;
+                self.refresh_suggestions();
+            }
+            PickerItem::File(abs_path) => {
+                let is_dir = abs_path.ends_with(std::path::MAIN_SEPARATOR);
+                let mut rel_path = std::path::Path::new(&abs_path)
+                    .strip_prefix(&self.work_dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| abs_path.clone());
+                if is_dir && !rel_path.ends_with(std::path::MAIN_SEPARATOR) {
+                    rel_path.push(std::path::MAIN_SEPARATOR);
+                }
                 let display = format!("@{}", rel_path);
                 let element_text = format!("{} ", display);
                 self.input
@@ -877,11 +933,71 @@ impl App {
                 self.file_picker
                     .pending_mentions
                     .push((display, format!("@{}", abs_path)));
+                self.file_picker.active = false;
+                self.refresh_suggestions();
             }
         }
-        self.file_picker.active = false;
-        self.refresh_suggestions();
     }
+}
+
+/// Swaps each picker mention's display text (`@rel/path`) for the token the
+/// model receives (`@abs/path`, space-terminated so a path glued to
+/// punctuation still parses). Skill mentions are identical on both sides and
+/// pass through untouched — the terminating replace would otherwise double
+/// the space the picker already inserted. Returns the text plus the
+/// `(value, display)` pairs behind the highlight ranges.
+fn expand_pending_mentions(
+    text: &str,
+    pending: &[(String, String)],
+) -> (String, Vec<(String, String)>) {
+    if pending.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let mut result = text.to_string();
+    let mut display_map = Vec::with_capacity(pending.len());
+    for (display, abs) in pending {
+        if display != abs {
+            let abs_spaced = format!("{abs} ");
+            result = result.replace(&format!("{display} "), &abs_spaced);
+            result = result.replace(display, &abs_spaced);
+        }
+        let value = abs.strip_prefix('@').unwrap_or(abs);
+        display_map.push((value.to_string(), display[1..].to_string()));
+    }
+    (result, display_map)
+}
+
+/// Max candidates the `@` popup lists (empty file queries show a few more)
+const PICKER_LIMIT: usize = 15;
+
+/// Skill indices matching `filter`, ranked: name prefix > name contains >
+/// description contains (case-insensitive; alphabetical within a tier —
+/// `skills` arrives sorted by name). An empty filter lists everything; names
+/// the `@skill:` grammar cannot express are skipped.
+pub(super) fn rank_skills(skills: &[SkillInfo], filter: &str) -> Vec<usize> {
+    let q = filter.to_lowercase();
+    let mut ranked: Vec<(u8, usize)> = skills
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_mentionable_skill_name(&s.name))
+        .filter_map(|(i, s)| {
+            if q.is_empty() {
+                return Some((0, i));
+            }
+            let name = s.name.to_lowercase();
+            if name.starts_with(&q) {
+                Some((0, i))
+            } else if name.contains(&q) {
+                Some((1, i))
+            } else if s.description.to_lowercase().contains(&q) {
+                Some((2, i))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranked.sort_by_key(|&(tier, _)| tier);
+    ranked.into_iter().map(|(_, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -944,6 +1060,77 @@ mod tests {
         assert!(App::image_path_from_paste(r"C:\docs\readme.txt").is_none());
         assert!(App::image_path_from_paste("hello world").is_none());
         assert!(App::image_path_from_paste("").is_none());
+    }
+
+    #[test]
+    fn skill_picker_query_and_entry_visibility() {
+        use super::App;
+        assert_eq!(App::skill_picker_query("skill:"), Some(""));
+        assert_eq!(App::skill_picker_query("skill:p"), Some("p"));
+        assert_eq!(App::skill_picker_query("skills:"), None);
+        assert_eq!(App::skill_picker_query("s"), None);
+        // The entry row is offered for every prefix of `skill:` (either
+        // case) — including `skill:` itself, which skill mode claims first,
+        // so the entry check never sees it
+        for q in ["", "s", "SK", "skil", "skill", "skill:"] {
+            assert!(App::skill_entry_visible(q), "{q}");
+        }
+        for q in ["sr", "pdf", "skill:x"] {
+            assert!(!App::skill_entry_visible(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn rank_skills_orders_prefix_then_contains_then_description() {
+        use super::rank_skills;
+        use crate::agent::skill::SkillInfo;
+        let skill = |name: &str, description: &str| SkillInfo {
+            name: name.to_string(),
+            description: description.to_string(),
+            location: std::path::PathBuf::from("."),
+            content: String::new(),
+        };
+        let skills = vec![
+            skill("api-docs", "Export docs"),
+            skill("docx", "Word documents"),
+            skill("pdf", "Convert to PDF"),
+            skill("pdf-table", ""),
+            skill("sheets", "Worksheets to pdf"),
+            skill("pdf.tool", "dotted name the grammar cannot express"),
+        ];
+        // Empty filter keeps the alphabetical order; the dotted name is skipped
+        assert_eq!(rank_skills(&skills, ""), vec![0, 1, 2, 3, 4]);
+        // pdf (prefix) < pdf-table (prefix, alphabetical) < sheets (description hit)
+        assert_eq!(rank_skills(&skills, "PDF"), vec![2, 3, 4]);
+        // Name prefix beats name contains
+        assert_eq!(rank_skills(&skills, "doc"), vec![1, 0]);
+        assert!(rank_skills(&skills, "zzz").is_empty());
+        assert!(rank_skills(&skills, "dotted").is_empty());
+    }
+
+    #[test]
+    fn expand_pending_mentions_leaves_skill_mentions_untouched() {
+        use super::expand_pending_mentions;
+        let pending = vec![
+            ("@skill: pdf".to_string(), "@skill: pdf".to_string()),
+            ("@src/a.rs".to_string(), "@D:/p/src/a.rs".to_string()),
+        ];
+        let (out, pairs) =
+            expand_pending_mentions("看 @skill: pdf 和 @src/a.rs，再 @skill: pdf.", &pending);
+        // Skill tokens stay byte-identical (the picker's trailing space is
+        // not doubled); file paths expand and gain the terminating space
+        assert_eq!(out, "看 @skill: pdf 和 @D:/p/src/a.rs ，再 @skill: pdf.");
+        assert_eq!(
+            pairs,
+            vec![
+                ("skill: pdf".to_string(), "skill: pdf".to_string()),
+                ("D:/p/src/a.rs".to_string(), "src/a.rs".to_string()),
+            ]
+        );
+        assert_eq!(
+            expand_pending_mentions("plain", &[]),
+            ("plain".to_string(), Vec::new())
+        );
     }
 
     #[test]

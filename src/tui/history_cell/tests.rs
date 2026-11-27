@@ -71,6 +71,38 @@ fn user_message_cell_colors_image_placeholders_and_mentions() {
 }
 
 #[test]
+fn user_message_cell_colors_skill_mentions_by_token_prefix() {
+    use super::{CHAT_FG, CHAT_FILE_MENTION, CHAT_SKILL_MENTION};
+    let text = "@skill: pdf 和 @src/a.rs".to_string();
+    let skill_at = text.find("@skill: pdf").unwrap();
+    let file_at = text.find("@src/a.rs").unwrap();
+    let cell = UserMessageCell {
+        text,
+        plan_mode: false,
+        mentions: vec![
+            skill_at..skill_at + "@skill: pdf".len(),
+            file_at..file_at + "@src/a.rs".len(),
+        ],
+        images: vec![],
+        pending: false,
+    };
+    let fgs: Vec<(String, Option<ratatui::style::Color>)> = cell.display_lines(80)[0]
+        .spans
+        .iter()
+        .map(|s| (s.content.to_string(), s.style.fg))
+        .collect();
+    assert_eq!(
+        fgs,
+        vec![
+            ("> ".into(), Some(CHAT_FG)),
+            ("@skill: pdf".into(), Some(CHAT_SKILL_MENTION)),
+            (" 和 ".into(), Some(CHAT_FG)),
+            ("@src/a.rs".into(), Some(CHAT_FILE_MENTION)),
+        ]
+    );
+}
+
+#[test]
 fn user_message_cell_pending_dims_highlighted_spans() {
     use super::{CHAT_FILE_MENTION, CHAT_IMAGE};
     use ratatui::style::Modifier;

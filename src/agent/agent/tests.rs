@@ -367,6 +367,7 @@ fn test_stream_state_with(supports_vision: bool, native_reasoning: bool) -> Agen
         ),
         work_dir: ".".to_string(),
         retry: RetryConfig::default(),
+        skill_names: Arc::default(),
         interject_rx: tokio::sync::mpsc::channel(1).1,
         delivered_interject_ids: std::collections::HashSet::new(),
     }
@@ -703,6 +704,69 @@ async fn drain_interjections_appends_user_messages_and_emits_events() {
         super::stream::drain_interjections(&mut state, &event_tx).await,
         0
     );
+}
+
+#[tokio::test]
+async fn drain_interjections_appends_skill_mention_reminder_after_echo() {
+    let mut state = test_stream_state(false);
+    state.skill_names = Arc::new(["pdf".to_string()].into_iter().collect());
+    let (interject_tx, interject_rx) = tokio::sync::mpsc::channel(8);
+    state.interject_rx = interject_rx;
+    let (event_tx, mut event_rx) = crate::agent::event::create_core_event_channel();
+
+    for (id, content) in [
+        ("c1", "@skill: pdf 顺便导出"),
+        ("c2", "@skill: nope 不存在的技能"),
+    ] {
+        interject_tx
+            .send(crate::agent::event::Interjection {
+                client_id: id.to_string(),
+                content: content.to_string(),
+                attachments: vec![],
+                mentions: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        super::stream::drain_interjections(&mut state, &event_tx).await,
+        2
+    );
+    let user_text = |i: usize| match state.messages[i].as_ref() {
+        CompatibleChatCompletionRequestMessage::User(u) => match &u.content {
+            ChatCompletionRequestUserMessageContent::Text(t) => t.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    // Known skill: the reminder follows the user's text on the same message
+    assert!(user_text(0).starts_with("@skill: pdf 顺便导出\n\n<system-reminder>"));
+    assert!(user_text(0).contains("skill(s) in this message: pdf."));
+    // Unknown skill: nothing appended
+    assert_eq!(user_text(1), "@skill: nope 不存在的技能");
+
+    // Echo first (the consumer persists the row), then the reminder lands
+    match event_rx.recv().await.unwrap() {
+        crate::agent::event::CoreEvent::UserMessage { interjection } => {
+            assert_eq!(interjection.client_id, "c1");
+        }
+        other => panic!("expected UserMessage event, got {other:?}"),
+    }
+    match event_rx.recv().await.unwrap() {
+        crate::agent::event::CoreEvent::PersistUserReminder { reminder, .. } => {
+            assert!(reminder.contains("skill(s) in this message: pdf."));
+        }
+        other => panic!("expected PersistUserReminder event, got {other:?}"),
+    }
+    match event_rx.recv().await.unwrap() {
+        crate::agent::event::CoreEvent::UserMessage { interjection } => {
+            assert_eq!(interjection.client_id, "c2");
+        }
+        other => panic!("expected UserMessage event, got {other:?}"),
+    }
+    // No reminder for the unknown name — the channel is drained
+    assert!(event_rx.try_recv().is_err());
 }
 
 #[tokio::test]

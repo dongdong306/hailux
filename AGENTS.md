@@ -355,6 +355,28 @@ Project-level overrides: `<work_dir>/.hailux/{skills,agents,commands}/` and ance
   `shell` stays available but is hard-gated by `permission/shell_readonly.rs::is_read_only_shell_command`
   (fail-closed allowlist: git read subcommands, ls/cat/grep, PowerShell Get-* cmdlets; redirects
   `>`/`>>` and unknown commands are denied) — rejected in the agent permission check without a dialog.
+- **`@skill: <name>` mentions**: the message **text is the single source of truth** —
+  `agent/skill.rs::parse_skill_mentions` (start-of-text/after-whitespace `@skill:`, optional space,
+  `[A-Za-z0-9_-]+` name, case-sensitive) runs at both user-entry points, `Agent::chat_stream` and
+  `stream.rs::drain_interjections`, filtered against `Agent::skill_names` (set by the builders,
+  subagents get their filtered set). Known names append `prompts::SKILL_MENTION_REMINDER` to the
+  user message and emit `PersistUserReminder` (after the plan reminder, before the failure one) so
+  the row's `runtime_meta.system_reminder` rebuilds byte-identically; the model then loads the skill
+  with the `skill` tool itself (no content is injected by hailux). Unknown names are ignored.
+  `ChatMention.kind = "skill"` (`web/protocol.rs`, mirrored by `agent::event::Mention`) is
+  **display-only**: ranges are computed from the text (`mentions_for` / web `expandMentions`, which
+  also register hand-typed tokens), storage keeps ranges only and the renderers read the kind off
+  the `@skill:` prefix of the token (TUI `UserMessageCell`, web `thread.tsx`). TUI
+  `rewrite_mentions` resolves each hit's display from the hit's own token text — hits are
+  position-ordered while registered values may have no hit at all, so index pairing would
+  borrow a neighbour's display. Completion: the `@` picker (`tui/app/chat_input.rs`, web
+  `chat-input.tsx`) has three row kinds — the pinned `skill:` entry row (shown while the query is
+  a case-insensitive prefix of `skill:` and some skill has a name the mention grammar can express
+  — `is_mentionable_skill_name`, hand-written SKILL.md names are not validated; selecting rewrites
+  to `@skill:` **without a trailing space**, since the query closes on whitespace, and reopens in
+  skill mode), skill rows (`rank_skills` / `rankSkills`: name prefix > name contains >
+  description contains; unmentionable names skipped), file rows. Web loads skills through
+  `ensureSkillsLoaded` (30s TTL, per work dir).
 - **CRLF handling**: `EditTool` normalizes line endings to match the file's style before
   string matching, so LLM-provided `\n` works on `\r\n` files. `.gitattributes` forces LF
   for `*.rs`/`*.sql`/`*.json`/`*.toml` (migration checksum safety); web `*.tsx/*.ts` fall

@@ -53,3 +53,6 @@ When referencing specific functions or code snippets, include the `file_path:lin
 # @Path Mentions
 User messages may contain path mentions in the form of `@absolute_path`, indicating the user is referencing that file or folder (folder paths end with a path separator, e.g., `@src/components/`).
 Proactively use the read tool to read the referenced content before responding: for files it returns the file contents, and for folder mentions a directory listing.
+
+# @Skill Mentions
+User messages may reference a skill explicitly as `@skill: <name>`. A `<system-reminder>` on that message lists the referenced skills: load each with the `skill` tool before answering, then follow the loaded instructions for that request.

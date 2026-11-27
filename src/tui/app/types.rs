@@ -65,6 +65,20 @@ pub(super) enum PickerAction {
     NewSession,
 }
 
+/// One row of the `@` picker popup. The mode follows the typed query: file
+/// mode lists the pinned skill entry (while the query is a prefix of
+/// `skill:`) plus directory hits; skill mode (`skill:` prefix) lists skills.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PickerItem {
+    /// Selecting rewrites the typed `@query` to `@skill:` and switches the
+    /// picker to skill mode — nothing is recorded as a mention yet
+    SkillEntry,
+    /// Index into `App.skills`
+    Skill(usize),
+    /// Absolute path (directories end with a path separator)
+    File(String),
+}
+
 pub(super) enum ModelPickerAction {
     Close,
     Switch(ModelEntry),
@@ -210,16 +224,26 @@ pub(crate) fn rewrite_mentions(
     mentions: &[(String, String)],
 ) -> (String, Vec<std::ops::Range<usize>>) {
     let values: Vec<String> = mentions.iter().map(|(v, _)| v.clone()).collect();
-    let displays: Vec<&str> = mentions.iter().map(|(_, d)| d.as_str()).collect();
     let hits = locate_mentions(text, &values);
     let mut out = String::with_capacity(text.len());
     let mut spans = Vec::new();
     let mut last = 0;
-    for (i, h) in hits.iter().enumerate() {
+    for h in &hits {
         out.push_str(&text[last..h.start]);
+        let token = &text[h.clone()];
+        // Hits are sorted by position, not by the registration order of
+        // `mentions`, and a registered value may have no hit at all (the
+        // compact/spelled-out skill pairs) — the hit text is exactly `@value`,
+        // so the display is looked up by token, never by index
+        let name = token.strip_prefix('@').unwrap_or(token);
+        let display = mentions
+            .iter()
+            .find(|(v, _)| v == name)
+            .map(|(_, d)| d.as_str())
+            .unwrap_or(name);
         let span_start = out.len();
         out.push('@');
-        out.push_str(displays[i]);
+        out.push_str(display);
         spans.push(span_start..out.len());
         last = h.end;
     }
@@ -482,6 +506,30 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert_eq!(&out[spans[0].clone()], "@a/b/c.rs");
         assert_eq!(&out[spans[1].clone()], "@a.rs");
+    }
+
+    #[test]
+    fn rewrite_mentions_looks_display_up_by_token_not_position() {
+        // Picker order differs from text order, and a registered value with
+        // no hit must not shift the display of the ones that do hit
+        let input = "@D:/p/src/a.rs 与 @D:/p/src/b.rs 以及 @D:/p/src/a/b/c.rs";
+        let pairs = vec![
+            ("D:/p/src/c.rs".to_string(), "missing.rs".to_string()),
+            ("D:/p/src/b.rs".to_string(), "src/b.rs".to_string()),
+            ("D:/p/src/a/b/c.rs".to_string(), "a/b/c.rs".to_string()),
+            ("D:/p/src/a.rs".to_string(), "src/a.rs".to_string()),
+        ];
+        let (out, spans) = rewrite_mentions(input, &pairs);
+        assert_eq!(out, "@src/a.rs 与 @src/b.rs 以及 @a/b/c.rs");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&out[spans[0].clone()], "@src/a.rs");
+        assert_eq!(&out[spans[1].clone()], "@src/b.rs");
+        assert_eq!(&out[spans[2].clone()], "@a/b/c.rs");
+        // The same value twice in the text keeps its own display both times
+        let pairs = vec![("D:/p/src/a.rs".to_string(), "src/a.rs".to_string())];
+        let (out, spans) = rewrite_mentions("@D:/p/src/a.rs 和 @D:/p/src/a.rs", &pairs);
+        assert_eq!(out, "@src/a.rs 和 @src/a.rs");
+        assert_eq!(spans.len(), 2);
     }
 
     #[test]

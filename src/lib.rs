@@ -108,6 +108,7 @@ pub fn build_agent_base(
     agent.register_tool(Box::new(TodoWriteTool));
 
     let skills = skill::discover_skills(work_dir).unwrap_or_default();
+    agent.set_skill_names(skills.iter().map(|s| s.name.clone()));
     if !skills.is_empty() {
         agent.register_tool(Box::new(SkillTool::new(skills.clone())));
     }

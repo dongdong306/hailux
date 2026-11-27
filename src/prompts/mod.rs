@@ -13,6 +13,10 @@ pub const DEFAULT_HELP_SKILL_MD: &str = include_str!("default_help_skill.md");
 pub const COMPACT: &str = include_str!("compact.txt");
 pub const INIT: &str = include_str!("init.txt");
 pub const TITLE: &str = include_str!("title.txt");
+/// Appended to a user message that explicitly references skills as
+/// `@skill: <name>`; `{names}` is the comma-separated list of known names
+/// (see `agent::skill::skill_mention_reminder`)
+pub const SKILL_MENTION_REMINDER: &str = include_str!("skill_mention.txt");
 
 pub mod tools {
     pub const QUESTION: &str = include_str!("tools/question.txt");

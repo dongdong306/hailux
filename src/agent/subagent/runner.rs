@@ -119,6 +119,7 @@ impl SharedTaskCtx {
                 .collect();
             if !filtered_skills.is_empty() {
                 agent.register_tool(Box::new(SkillTool::new(filtered_skills.clone())));
+                agent.set_skill_names(filtered_skills.iter().map(|s| s.name.clone()));
                 // Inject the skill summary into the system prompt
                 let available = format_available_skills(&filtered_skills);
                 if !available.is_empty() {

@@ -757,6 +757,7 @@ impl App {
         self.file_picker.reset();
         self.should_auto_scroll = true;
         self.scroll_offset = 0;
+        let mention_display = with_hand_typed_skill_mentions(&input, mention_display);
         let (display_text, mention_spans) =
             super::types::rewrite_mentions(&input, &mention_display);
         self.messages.push(Message::User {
@@ -1109,10 +1110,13 @@ impl App {
             // Mention offsets are computed against the raw text; a rendered
             // command template shifts them — drop mentions there instead of
             // emitting wrong ranges
+            let item = &self.queue[pos];
+            let mention_display =
+                with_hand_typed_skill_mentions(&item.text, item.mention_display.clone());
             let mentions = if expanded {
                 Vec::new()
             } else {
-                mentions_for(&item.text, &item.mention_display)
+                mentions_for(&item.text, &mention_display)
             };
             let ok = self.agent.interject(crate::agent::event::Interjection {
                 client_id: client_id.to_string(),
@@ -1124,9 +1128,8 @@ impl App {
                 // The item stays queued (in_flight) until the UserMessage echo
                 // removes it, so an InterjectDropped finds it intact
                 self.queue[pos].in_flight = true;
-                let item = &self.queue[pos];
                 let (display_text, mention_spans) =
-                    super::types::rewrite_mentions(&item.text, &item.mention_display);
+                    super::types::rewrite_mentions(&self.queue[pos].text, &mention_display);
                 self.push_turn_output(Message::User {
                     text: display_text,
                     plan_mode: self.plan_mode,
@@ -1271,7 +1274,9 @@ impl App {
 const INTERJECT_DROPPED_NOTICE: &str = "插话未送达（任务已中断或结束），消息已放回排队列表";
 
 /// Mention metadata for a message body, as core-level `Mention` values
-/// (offsets in Unicode code points against `text`)
+/// (offsets in Unicode code points against `text`). Storage keeps ranges
+/// only, so the kind is read off the token itself: `@skill:` prefix = skill,
+/// anything else = file (absolute path).
 pub(super) fn mentions_for(
     text: &str,
     mention_display: &[(String, String)],
@@ -1282,13 +1287,38 @@ pub(super) fn mentions_for(
     let values: Vec<String> = mention_display.iter().map(|(abs, _)| abs.clone()).collect();
     crate::tui::app::types::locate_mentions(text, &values)
         .iter()
-        .map(|r| crate::tui::app::types::byte_range_to_char_range(text, r))
-        .map(|r| crate::agent::event::Mention {
+        .map(|r| {
+            let is_skill = text[r.clone()].starts_with("@skill:");
+            (
+                crate::tui::app::types::byte_range_to_char_range(text, r),
+                is_skill,
+            )
+        })
+        .map(|(r, is_skill)| crate::agent::event::Mention {
             start: r.start,
             end: r.end,
-            kind: "file".to_string(),
+            kind: if is_skill { "skill" } else { "file" }.to_string(),
         })
         .collect()
+}
+
+/// Hand-typed `@skill: <name>` tokens get the same mention metadata as
+/// picker-inserted ones: the agent parses the message text either way, this
+/// only keeps the highlight and the persisted `kind` consistent. Both the
+/// spaced and the compact form are registered; the one absent from the text
+/// simply never matches.
+pub(super) fn with_hand_typed_skill_mentions(
+    text: &str,
+    mut mention_display: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    for name in crate::agent::skill::parse_skill_mentions(text) {
+        for value in [format!("skill: {name}"), format!("skill:{name}")] {
+            if !mention_display.iter().any(|(v, _)| *v == value) {
+                mention_display.push((value.clone(), value));
+            }
+        }
+    }
+    mention_display
 }
 
 pub(super) fn mentions_json_for(
@@ -1523,5 +1553,68 @@ mod tests {
         let chars: Vec<char> = text.chars().collect();
         assert_eq!(chars[start], '@');
         assert_eq!(chars[end - 1], 's');
+    }
+
+    #[test]
+    fn mentions_for_marks_skill_kind_from_the_token() {
+        let pairs = vec![
+            ("skill: pdf".to_string(), "skill: pdf".to_string()),
+            ("D:/p/src/main.rs".to_string(), "src/main.rs".to_string()),
+        ];
+        let text = "@skill: pdf 看下 @D:/p/src/main.rs";
+        let list = mentions_for(text, &pairs);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].kind, "skill");
+        assert_eq!(list[1].kind, "file");
+        let chars: Vec<char> = text.chars().collect();
+        assert_eq!(chars[list[0].start], '@');
+        assert_eq!(chars[list[0].end - 1], 'f');
+    }
+
+    #[test]
+    fn hand_typed_skill_mentions_register_both_spellings_once() {
+        let text = "用 @skill:pdf 和 @skill: docx，再加一次 @skill:pdf";
+        let pairs = with_hand_typed_skill_mentions(text, Vec::new());
+        let values: Vec<&str> = pairs.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(
+            values,
+            vec!["skill: pdf", "skill:pdf", "skill: docx", "skill:docx"]
+        );
+        // Already-registered picker mentions are not duplicated
+        let again = with_hand_typed_skill_mentions(
+            text,
+            vec![("skill:pdf".to_string(), "skill:pdf".to_string())],
+        );
+        assert_eq!(again.len(), 4);
+        // The metadata lands on every occurrence of the exact spelling present
+        let list = mentions_for(text, &pairs);
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|m| m.kind == "skill"));
+        // No skill references: the list is untouched
+        assert_eq!(
+            with_hand_typed_skill_mentions("plain @D:/p/a.rs", Vec::new()),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    #[test]
+    fn hand_typed_skill_mentions_rewrite_keeps_every_token_verbatim() {
+        // Half of the registered spellings never hit the text, so hits and
+        // pairs are not index-aligned: the bubble must still show each token
+        // as typed instead of borrowing a neighbour's display
+        for text in [
+            "@skill: pdf 和 @skill: docx",
+            "@skill:pdf 和 @skill: docx",
+            "用 @skill: pdf，再 @skill:docx，最后 @skill: xlsx",
+        ] {
+            let pairs = with_hand_typed_skill_mentions(text, Vec::new());
+            let (display, spans) = crate::tui::app::types::rewrite_mentions(text, &pairs);
+            assert_eq!(display, text, "{text}");
+            let expected = crate::agent::skill::parse_skill_mentions(text).len();
+            assert_eq!(spans.len(), expected, "{text}");
+            for span in &spans {
+                assert!(display[span.clone()].starts_with("@skill:"), "{text}");
+            }
+        }
     }
 }

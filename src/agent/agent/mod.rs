@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +72,9 @@ pub struct Agent {
     /// `<system-reminder>` on the new user message. The error itself never
     /// enters the stored context as an assistant message.
     last_error: Arc<std::sync::Mutex<Option<String>>>,
+    /// Names of the discovered skills: `@skill: <name>` references in a user
+    /// message only produce a reminder for known names (set by the builder)
+    skill_names: Arc<HashSet<String>>,
 }
 
 impl Agent {
@@ -106,7 +110,13 @@ impl Agent {
             retry,
             interject_slot: Arc::new(std::sync::Mutex::new(None)),
             last_error: Arc::new(std::sync::Mutex::new(None)),
+            skill_names: Arc::default(),
         }
+    }
+
+    /// Register the discovered skill names (see `skill_names`).
+    pub fn set_skill_names(&mut self, names: impl IntoIterator<Item = String>) {
+        self.skill_names = Arc::new(names.into_iter().collect());
     }
 
     pub fn event_hub(&self) -> &super::event::EventHub {
@@ -277,6 +287,21 @@ impl Agent {
             });
         }
 
+        // Explicit `@skill: <name>` references: the token text is the source
+        // of truth (the display-only mention metadata is never read here).
+        // The reminder asks the model to load the skills itself and lands in
+        // the row's runtime_meta like the plan reminders, so rebuilds stay
+        // byte-identical. Same injection point and ordering as
+        // `drain_interjections` for mid-run interjections.
+        if let Some(reminder) = super::skill::skill_mention_reminder(user_input, &self.skill_names)
+        {
+            messages::append_text_to_last_user_message(&mut self.messages, &reminder);
+            let _ = event_tx.try_send(CoreEvent::PersistUserReminder {
+                session_id: session_id.to_string(),
+                reminder,
+            });
+        }
+
         // Surface the previous run's failure as a transient system-reminder on
         // the new user message (the DB user row keeps the original text only;
         // the reminder lands in the row's runtime_meta via PersistUserReminder
@@ -326,6 +351,7 @@ impl Agent {
             permission,
             work_dir,
             retry: self.retry.clone(),
+            skill_names: self.skill_names.clone(),
             interject_rx,
             delivered_interject_ids: std::collections::HashSet::new(),
         };

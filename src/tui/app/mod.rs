@@ -8,8 +8,8 @@ mod session_ops;
 pub(crate) mod types;
 
 pub(crate) use types::AppState;
-use types::QueuedItem;
 pub use types::{AppSharedState, Message};
+use types::{PickerItem, QueuedItem};
 
 use paste::PasteBurst;
 
@@ -47,7 +47,7 @@ pub(super) const BATCH_MAX_EVENTS: usize = 128;
 #[derive(Default)]
 pub(super) struct FilePickerState {
     pub(super) active: bool,
-    pub(super) results: Vec<String>,
+    pub(super) results: Vec<PickerItem>,
     pub(super) selected: usize,
     pub(super) pending_mentions: Vec<(String, String)>,
     pub(super) cached: Option<Vec<(String, String)>>,

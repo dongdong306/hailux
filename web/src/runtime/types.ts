@@ -291,7 +291,8 @@ export interface ChatAttachment {
   data_url: string;
 }
 
-/** @ mention metadata: start/end are Unicode code point offsets in content (backend contract `ChatMention` in protocol.rs) */
+/** @ mention metadata: start/end are Unicode code point offsets in content (backend contract `ChatMention` in protocol.rs).
+ *  `kind`: "file" for `@<absolute path>` tokens, "skill" for `@skill: <name>` tokens. Display-only — the backend reads the message text itself. */
 export interface ChatMention {
   start: number;
   end: number;
