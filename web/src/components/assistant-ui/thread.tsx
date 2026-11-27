@@ -14,7 +14,15 @@ import {
   ThreadPrimitive,
   type PartState,
 } from "@assistant-ui/react";
-import { ArrowDown, Check, Copy, Gauge, Loader2, Terminal } from "lucide-react";
+import {
+  ArrowDown,
+  Check,
+  Copy,
+  Gauge,
+  Loader2,
+  Sparkles,
+  Terminal,
+} from "lucide-react";
 import { cn, fmtTokens } from "../../lib/utils";
 import { splitByMentions, mentionDisplayPath } from "../../lib/mentions";
 import { MentionIcon } from "../mention-icon";
@@ -57,6 +65,19 @@ function UserMessage({ mentions }: { mentions?: ChatMention[] }) {
                 {splitByMentions(text, mentions).map((seg, i) => {
                   if (!seg.kind) {
                     return <span key={i}>{seg.text}</span>;
+                  }
+                  // `@skill: <name>` tokens carry the kind; paths resolve to a work-dir-relative label
+                  if (seg.kind === "skill") {
+                    return (
+                      <span
+                        key={i}
+                        title={seg.value}
+                        className="mx-0.5 rounded-md px-1 py-0.5 text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 dark:hover:bg-emerald-400/10"
+                      >
+                        <Sparkles className="mr-1 inline-block size-3.5 align-[-1px]" />
+                        {(seg.value ?? "").slice(1)}
+                      </span>
+                    );
                   }
                   const rel = mentionDisplayPath((seg.value ?? "").slice(1), workDir);
                   return (

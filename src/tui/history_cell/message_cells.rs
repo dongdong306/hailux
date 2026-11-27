@@ -7,8 +7,8 @@ use crate::tui::event::TaskStatus;
 use crate::tui::markdown;
 
 use super::{
-    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, HistoryCell, PLAN_BADGE, SENDING_TAG, finish_hasher,
-    wrap_text,
+    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, CHAT_SKILL_MENTION, HistoryCell, PLAN_BADGE,
+    SENDING_TAG, finish_hasher, wrap_text,
 };
 
 /// Session header card: rounded border showing model name and working directory
@@ -101,6 +101,7 @@ pub(crate) struct UserMessageCell {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Highlight {
     Mention,
+    SkillMention,
     Image,
 }
 
@@ -108,19 +109,30 @@ impl Highlight {
     fn color(self) -> Color {
         match self {
             Highlight::Mention => CHAT_FILE_MENTION,
+            Highlight::SkillMention => CHAT_SKILL_MENTION,
             Highlight::Image => CHAT_IMAGE,
         }
     }
 }
 
+/// Storage keeps mention ranges only; an `@skill: <name>` token carries its
+/// kind in the text itself, so the range's prefix decides the color
+const SKILL_MENTION_PREFIX: &str = "@skill:";
+
 impl UserMessageCell {
     fn highlight_at(&self, off: usize) -> Option<Highlight> {
+        if let Some(r) = self.mentions.iter().find(|r| off >= r.start && off < r.end) {
+            let is_skill = self.text[r.clone()].starts_with(SKILL_MENTION_PREFIX);
+            return Some(if is_skill {
+                Highlight::SkillMention
+            } else {
+                Highlight::Mention
+            });
+        }
         let within = |ranges: &[std::ops::Range<usize>]| {
             ranges.iter().any(|r| off >= r.start && off < r.end)
         };
-        if within(&self.mentions) {
-            Some(Highlight::Mention)
-        } else if within(&self.images) {
+        if within(&self.images) {
             Some(Highlight::Image)
         } else {
             None

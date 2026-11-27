@@ -129,6 +129,8 @@ impl ToolCategory {
 pub(crate) const CHAT_FG: Color = Color::Rgb(248, 250, 252); // #F8FAFC
 pub(crate) const CHAT_PASTE: Color = Color::Rgb(34, 211, 238); // #22D3EE
 pub(crate) const CHAT_FILE_MENTION: Color = Color::Rgb(251, 191, 36); // #FBBF24
+/// `@skill: <name>` mentions — the same green as `ToolKind::Skill`
+pub(crate) const CHAT_SKILL_MENTION: Color = Color::Rgb(100, 200, 150); // #64C896
 pub(crate) const CHAT_IMAGE: Color = Color::Rgb(167, 139, 250); // #A78BFA
 pub(crate) const PLAN_BADGE: Color = Color::Rgb(217, 159, 7); // #D99F07
 

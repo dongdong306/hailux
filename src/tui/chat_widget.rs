@@ -6,12 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::types::Message;
+use super::app::types::{Message, PickerItem};
 use super::command;
 use super::history_cell::{
-    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, CHAT_PASTE, HistoryCell, PLAN_BADGE, SENDING_TAG,
+    CHAT_FG, CHAT_FILE_MENTION, CHAT_IMAGE, CHAT_PASTE, CHAT_SKILL_MENTION, HistoryCell,
+    PLAN_BADGE, SENDING_TAG,
 };
 use super::input::ElementKind;
+use crate::agent::skill::SkillInfo;
 
 pub struct RenderCache {
     entries: HashMap<u64, Vec<Line<'static>>>,
@@ -119,7 +121,9 @@ pub struct ChatWidget<'a> {
     pub max_context_tokens: u32,
     pub spinner_frame: usize,
     pub show_file_picker: bool,
-    pub file_picker_results: &'a [String],
+    pub picker_items: &'a [PickerItem],
+    /// Resolves `PickerItem::Skill` rows for the popup (name + description)
+    pub skills: &'a [SkillInfo],
     pub file_picker_selected: usize,
     pub user_msg_sent_at: Option<Instant>,
     pub render_cache: &'a mut RenderCache,
@@ -231,7 +235,7 @@ impl<'a> ChatWidget<'a> {
                 self.render_suggestions(area, input_area, buf);
             }
 
-            if self.show_file_picker && !self.file_picker_results.is_empty() {
+            if self.show_file_picker && !self.picker_items.is_empty() {
                 self.render_file_picker(area, input_area, buf);
             }
         }
@@ -435,6 +439,7 @@ impl<'a> ChatWidget<'a> {
         let text_style = Style::default().fg(CHAT_FG);
         let element_style = Style::default().fg(CHAT_PASTE);
         let file_mention_style = Style::default().fg(CHAT_FILE_MENTION);
+        let skill_mention_style = Style::default().fg(CHAT_SKILL_MENTION);
         let image_style = Style::default().fg(CHAT_IMAGE);
 
         let mut visual_lines: Vec<Line<'static>> = Vec::new();
@@ -484,6 +489,7 @@ impl<'a> ChatWidget<'a> {
                 let ch_style = match in_element {
                     Some(ElementKind::Paste) => element_style,
                     Some(ElementKind::FileMention) => file_mention_style,
+                    Some(ElementKind::SkillMention) => skill_mention_style,
                     Some(ElementKind::Image) => image_style,
                     None => text_style,
                 };
@@ -745,22 +751,90 @@ impl<'a> ChatWidget<'a> {
         paragraph.render(inner, buf);
     }
 
+    /// `@` picker popup: the pinned `skill:` entry / skill rows (name + dim
+    /// description) in file mode's skill mode, file rows otherwise. The
+    /// description truncates so the popup never exceeds the terminal width.
     fn render_file_picker(&self, full_area: Rect, input_area: Rect, buf: &mut Buffer) {
-        let count = self.file_picker_results.len() as u16;
-        let display_paths: Vec<String> = self
-            .file_picker_results
+        // popup = content + 4 (borders/padding), and the inner area loses
+        // the two border columns — keep the content from clipping
+        let max_content = full_area.width.saturating_sub(6).max(10) as usize;
+        let lines: Vec<Line> = self
+            .picker_items
             .iter()
-            .map(|abs| {
-                std::path::Path::new(abs)
-                    .strip_prefix(self.directory)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| abs.clone())
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let selected = i == self.file_picker_selected;
+                let (main, dim) = if selected {
+                    (Color::Black, Color::Black)
+                } else {
+                    match item {
+                        PickerItem::SkillEntry | PickerItem::Skill(_) => {
+                            (CHAT_SKILL_MENTION, Color::DarkGray)
+                        }
+                        PickerItem::File(_) => (Color::Yellow, Color::DarkGray),
+                    }
+                };
+                let sel = |fg: Color| {
+                    if selected {
+                        Style::default().fg(fg).bg(Color::Yellow)
+                    } else {
+                        Style::default().fg(fg)
+                    }
+                };
+                let at = sel(if selected {
+                    Color::Black
+                } else {
+                    Color::DarkGray
+                });
+                let spans = match item {
+                    PickerItem::SkillEntry => vec![
+                        Span::styled("@ ", at),
+                        Span::styled("skill:", sel(main)),
+                        Span::styled("  引用技能", sel(dim)),
+                    ],
+                    PickerItem::Skill(idx) => {
+                        let skill = self.skills.get(*idx)?;
+                        let mut spans = vec![
+                            Span::styled("@skill: ", at),
+                            Span::styled(skill.name.clone(), sel(main)),
+                        ];
+                        if !skill.description.is_empty() {
+                            let used =
+                                "@skill: ".width() + UnicodeWidthStr::width(skill.name.as_str());
+                            let room = max_content.saturating_sub(used + 3);
+                            if room >= 4 {
+                                spans.push(Span::styled(
+                                    format!("  {}", truncate_chars(&skill.description, room)),
+                                    sel(dim),
+                                ));
+                            }
+                        }
+                        spans
+                    }
+                    PickerItem::File(abs) => {
+                        let display = std::path::Path::new(abs)
+                            .strip_prefix(self.directory)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| abs.clone());
+                        vec![
+                            Span::styled(
+                                "@ ",
+                                at.add_modifier(if selected {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                            ),
+                            Span::styled(display, sel(main)),
+                        ]
+                    }
+                };
+                Some(Line::from(spans))
             })
             .collect();
-        let max_path_width = display_paths.iter().map(|p| p.width()).max().unwrap_or(0);
-        let content_width = max_path_width + 2; // prefix "@ " + path
-        let popup_width = (content_width as u16 + 4).min(full_area.width);
-        let popup_height = count + 2;
+        let popup_width =
+            ((lines.iter().map(Line::width).max().unwrap_or(0) + 4) as u16).min(full_area.width);
+        let popup_height = lines.len() as u16 + 2;
 
         let popup_x = full_area.x;
         let popup_y = input_area.y.saturating_sub(popup_height);
@@ -776,28 +850,6 @@ impl<'a> ChatWidget<'a> {
 
         let inner = block.inner(popup_area);
         block.render(popup_area, buf);
-
-        let lines: Vec<Line> = display_paths
-            .iter()
-            .enumerate()
-            .map(|(i, path)| {
-                let is_selected = i == self.file_picker_selected;
-                let path_style = if is_selected {
-                    Style::default().fg(Color::Black).bg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::Yellow)
-                };
-                let at_style = if is_selected {
-                    Style::default().fg(Color::Black).bg(Color::Yellow).bold()
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                Line::from(vec![
-                    Span::styled("@ ", at_style),
-                    Span::styled(path.clone(), path_style),
-                ])
-            })
-            .collect();
 
         let paragraph = Paragraph::new(lines);
         paragraph.render(inner, buf);

@@ -1,0 +1,3 @@
+<system-reminder>
+The user explicitly referenced skill(s) in this message: {names}. Before answering, load each one with the `skill` tool (passing its `name`), then follow the loaded instructions for this request.
+</system-reminder>

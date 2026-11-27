@@ -112,6 +112,16 @@ Typing `@` in a message triggers a file picker that automatically searches for m
 
 File contents are automatically read and included in the conversation context when sending a message. Pasted text is also recognized as a whole element and can be deleted as a single atomic unit.
 
+## @ Skill Mentions
+
+Typing `@` also offers a pinned `skill:` entry (type `@s` to jump to it); confirming it inserts `@skill:` and switches the picker to skill mode:
+
+1. Type a name fragment after `@skill:`; skills are filtered by name prefix, then name, then description
+2. Use `↑↓` to select a skill, `Tab` or `Enter` to confirm — the result is inserted as `@skill: <name>` (an atomic element)
+3. Or type `@skill: <name>` by hand; the rest of the message is your request, e.g. `@skill: pdf convert this to a table`
+
+When the message is sent, a system reminder asks the LLM to load the referenced skills with the `skill` tool before answering. Unknown skill names are ignored.
+
 ## AGENTS.md Global Instructions
 
 AGENTS.md is a custom instruction file injected into the LLM system prompt, used to define project conventions, coding style, business rules, etc.
@@ -168,7 +178,7 @@ Write the specific instruction body here.
 
 ### Progressive Loading
 
-Skills use progressive loading: only `name` and `description` are injected into the system prompt. When the LLM determines a skill is needed, it loads the full body via the `skill` tool. Relative paths in the skill body are relative to the directory containing SKILL.md.
+Skills use progressive loading: only `name` and `description` are injected into the system prompt. When the LLM determines a skill is needed, it loads the full body via the `skill` tool. Relative paths in the skill body are relative to the directory containing SKILL.md. To request a skill explicitly, reference it in the message as `@skill: <name>` (see @ Skill Mentions).
 
 ### Example: Create a Code Review Skill
 

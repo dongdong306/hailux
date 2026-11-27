@@ -24,6 +24,10 @@ import type {
 
 const LAST_WORKDIR_KEY = "hailux.lastWorkDir";
 
+/** Skills fetched for the `@skill:` picker count as fresh for this long */
+const SKILLS_TTL_MS = 30_000;
+let skillsLoad: Promise<void> | null = null;
+
 /** crypto.randomUUID requires a secure context (HTTPS / localhost) — plain
  *  HTTP on a LAN IP leaves it undefined and would break enqueueing entirely */
 function genClientId(): string {
@@ -90,6 +94,8 @@ export const useApp = create<AppState>((set, get) => ({
   showModelMenu: false,
   activeView: "chat",
   skills: [],
+  skillsLoadedAt: null,
+  skillsLoadedFor: null,
   skillsError: null,
   mcpServers: [],
   mcpError: null,
@@ -258,13 +264,39 @@ export const useApp = create<AppState>((set, get) => ({
       const skills = await getJson<SkillEntry[]>(
         `/api/skills${workDir ? `?work_dir=${encodeURIComponent(workDir)}` : ""}`,
       );
-      set({ skills, skillsError: null });
+      set({
+        skills,
+        skillsError: null,
+        skillsLoadedAt: Date.now(),
+        skillsLoadedFor: workDir,
+      });
     } catch (e) {
       set({
         skills: [],
         skillsError: e instanceof Error ? e.message : String(e),
       });
     }
+  },
+
+  async ensureSkillsLoaded(): Promise<boolean> {
+    const { skillsLoadedAt, skillsLoadedFor, workDir } = get();
+    if (
+      skillsLoadedAt !== null &&
+      skillsLoadedFor === workDir &&
+      Date.now() - skillsLoadedAt < SKILLS_TTL_MS
+    )
+      return false;
+    // Share one request between rapid keystrokes (a failed load retries on
+    // the next open: it leaves skillsLoadedAt untouched)
+    if (!skillsLoad) {
+      skillsLoad = get()
+        .reloadSkills()
+        .finally(() => {
+          skillsLoad = null;
+        });
+    }
+    await skillsLoad;
+    return true;
   },
 
   async createSkill(input: {

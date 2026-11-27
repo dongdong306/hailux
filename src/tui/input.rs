@@ -5,6 +5,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(crate) enum ElementKind {
     Paste,
     FileMention,
+    /// `@skill: <name>` picked from the skill picker
+    SkillMention,
     Image,
 }
 

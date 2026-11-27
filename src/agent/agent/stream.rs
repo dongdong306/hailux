@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,9 @@ pub(super) struct AgentStreamState {
     pub(super) permission: PermissionManager,
     pub(super) work_dir: String,
     pub(super) retry: RetryConfig,
+    /// Known skill names: `@skill: <name>` references on an interjection get
+    /// the same reminder as `chat_stream` entries
+    pub(super) skill_names: Arc<HashSet<String>>,
     /// Swapped per run; drained at loop boundaries
     pub(super) interject_rx: tokio::sync::mpsc::Receiver<Interjection>,
     /// client_ids already injected this run: a repeated client_id is
@@ -140,6 +143,10 @@ pub(super) async fn drain_interjections(
             &interjection.attachments,
         ));
         state.messages.push(Arc::clone(&msg));
+        // Computed before the echo moves the interjection, appended after it
+        // (same ordering as the chat_stream entry: plan reminder first)
+        let skill_reminder =
+            crate::agent::skill::skill_mention_reminder(&interjection.content, &state.skill_names);
         let _ = event_tx.send(CoreEvent::UserMessage { interjection }).await;
         // Plan runs carry the reminder on every user entry (persistent
         // context, persisted via PersistUserReminder — arrives after the
@@ -156,6 +163,15 @@ pub(super) async fn drain_interjections(
                 .send(CoreEvent::PersistUserReminder {
                     session_id: state.session_id.clone(),
                     reminder: crate::prompts::PLAN_MODE.to_string(),
+                })
+                .await;
+        }
+        if let Some(reminder) = skill_reminder {
+            super::messages::append_text_to_last_user_message(&mut state.messages, &reminder);
+            let _ = event_tx
+                .send(CoreEvent::PersistUserReminder {
+                    session_id: state.session_id.clone(),
+                    reminder,
                 })
                 .await;
         }
