@@ -82,7 +82,10 @@ export type ServerEvent =
   | { type: "CompactStart"; text: string }
   | {
       type: "CompactComplete";
+      /** Rows that left the context in this compaction (the summarized head) */
       compacted_count: number;
+      /** Messages kept verbatim after the summary (live only) */
+      kept_count: number;
       /** Compaction duration (ms) */
       total_ms: number;
       /** Estimated context tokens after compaction (omitted without usage data; frontend skips context meter update) */

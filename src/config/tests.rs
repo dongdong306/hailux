@@ -403,6 +403,39 @@ fn supports_vision_unknown_model_defaults_false() {
     assert!(!resolved.supports_vision);
 }
 
+// ── Compaction config ────────────────────────────────
+
+#[test]
+fn compact_keep_tokens_default_and_window_cap() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.compact_keep_tokens, 15_000);
+    // 128K-class windows: the flat default applies as configured
+    assert_eq!(cfg.compact_keep_tokens_for(131_072), 15_000);
+    // A 32K model keeps at most a quarter of its window verbatim
+    assert_eq!(cfg.compact_keep_tokens_for(32_768), 8_192);
+    // `0` (full compaction) is never raised by the cap
+    cfg.compact_keep_tokens = 0;
+    assert_eq!(cfg.compact_keep_tokens_for(32_768), 0);
+}
+
+#[test]
+fn compact_keep_tokens_toml_roundtrip() {
+    let content = r#"
+main_model = "deepseek/deepseek-flash"
+compact_keep_tokens = 20000
+
+[providers.deepseek]
+api_key = "sk-test"
+"#;
+    let cfg: Config = toml::from_str(content).unwrap();
+    assert_eq!(cfg.compact_keep_tokens, 20_000);
+    let toml = config_to_toml(&cfg).unwrap();
+    assert!(
+        toml.contains("compact_keep_tokens = 20000"),
+        "toml:\n{toml}"
+    );
+}
+
 // ── Retry config ────────────────────────────────────
 
 #[test]

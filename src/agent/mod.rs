@@ -38,7 +38,7 @@ mod tools;
 mod utils;
 
 pub use agent::Agent;
-pub use agent::build_user_message;
+pub use agent::{CompactionSplit, build_user_message, context_summary_message};
 pub use command_def::{
     CommandRegistry, INIT_PLAN_MODE_MESSAGE, PromptExpansion, parse_slash_input,
 };

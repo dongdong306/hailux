@@ -23,12 +23,17 @@ export async function readError(resp: Response): Promise<string> {
 }
 
 /** Compact completion marker text (align with TUI CompactMarker: count + duration; history restore has no duration, count only) */
-export function compactMarkerText(count: number, totalMs?: number): string {
+export function compactMarkerText(
+  count: number,
+  totalMs?: number,
+  kept?: number,
+): string {
+  const keptTxt = kept !== undefined && kept > 0 ? ` · 保留最近 ${kept} 条` : "";
   const secs =
     totalMs !== undefined && totalMs > 0
       ? ` · ${Math.max(1, Math.round(totalMs / 1000))}s`
       : "";
-  return `已压缩 ${count} 条消息${secs}`;
+  return `已压缩 ${count} 条消息${keptTxt}${secs}`;
 }
 
 export function itemOps(
@@ -64,10 +69,14 @@ export function handleSharedEvent(
       ops.push({ kind: "compacting", text: event.text });
       return true;
     case "CompactComplete":
-      // Align with TUI: replace the whole status line with the completion marker (count + duration)
+      // Align with TUI: replace the whole status line with the completion marker (count + kept + duration)
       ops.patchLast(() => ({
         kind: "compact-marker",
-        text: compactMarkerText(event.compacted_count, event.total_ms),
+        text: compactMarkerText(
+          event.compacted_count,
+          event.total_ms,
+          event.kept_count,
+        ),
       }));
       // Align with TUI set_session_usage(estimated, 0): refresh context usage immediately
       // (context fields only; the top-bar cumulative accounting is unaffected by compaction)

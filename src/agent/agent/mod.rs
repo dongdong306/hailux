@@ -19,9 +19,15 @@
 //! context, so no exit reminder is owed afterwards.
 //!
 //! After a run, `sync_messages` swaps the final streamed list (tool results
-//! included) back in; `apply_compaction` replaces the context with the summary
-//! message (`request_compaction` drives it on a cloned list, so the stored
-//! context is only swapped by the caller's decision).
+//! included) back in; `apply_compaction` replaces everything but the newest
+//! `kept_rows` messages with the summary message (`request_compaction`
+//! drives the summary on a cloned list, so the stored context is only
+//! swapped by the caller's decision). The cut between summarized head and
+//! verbatim tail comes from `messages::compaction_split` — round-aligned,
+//! budgeted in estimated tokens; the summary itself is never a stored row.
+//! Both surfaces ask `resolve_keep_tokens` for the budget: the configured
+//! partial budget when at least two rows lie outside it, else a full
+//! compaction — never a per-surface policy.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -59,8 +65,10 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub use messages::build_user_message;
-use messages::{ensure_tool_call_parity, strip_media_for_compaction};
+pub use messages::{CompactionSplit, build_user_message, context_summary_message};
+use messages::{
+    compaction_split, ensure_tool_call_parity, is_context_summary, strip_media_for_compaction,
+};
 use stream::{AgentStreamState, finalize_messages, run_stream_loop};
 
 /// Bounds the worst-case cancel latency (cancel is a polled `AtomicBool`)
@@ -417,7 +425,11 @@ impl Agent {
         self.messages = messages;
     }
 
-    pub fn messages_excluding_system_count(&self) -> usize {
+    /// Test-only observation of the rebuilt context: the compaction
+    /// pre-check moved to [`Self::resolve_keep_tokens`], nothing in
+    /// production counts messages any more.
+    #[cfg(test)]
+    pub(crate) fn messages_excluding_system_count(&self) -> usize {
         self.messages
             .iter()
             .filter(|m| {
@@ -429,35 +441,87 @@ impl Agent {
             .count()
     }
 
-    pub fn apply_compaction(&mut self, summary: &str) {
-        self.messages.retain(|m| {
+    /// Replace the context with `[system] + [summary] + newest kept_rows
+    /// messages`. The tail is carried over verbatim (images included —
+    /// media stripping only ever applies to the summarized head), and
+    /// `kept_rows` must be the tail length of the split
+    /// [`Self::request_compaction`] derived from this very list: the
+    /// in-memory tail and the rows the consumer leaves active are 1:1.
+    pub fn apply_compaction(&mut self, summary: &str, kept_rows: usize) {
+        let kept_rows = kept_rows.min(self.messages.len());
+        let tail_start = self.messages.len() - kept_rows;
+        let is_system = |m: &SharedMessage| {
             matches!(
                 m.as_ref(),
                 CompatibleChatCompletionRequestMessage::System(_)
             )
-        });
-        self.messages.push(Arc::new(
-            ChatCompletionRequestUserMessage {
-                content: ChatCompletionRequestUserMessageContent::Text(format!(
-                    "[Context Summary]\n{summary}"
-                )),
-                name: None,
-            }
-            .into(),
-        ));
+        };
+        // System prompts and the (old) summary never belong to the tail: the
+        // split already guarantees it, the filter keeps the clamp total
+        let is_frame = |m: &SharedMessage| is_system(m) || is_context_summary(m);
+        let mut out: Vec<SharedMessage> = self
+            .messages
+            .iter()
+            .filter(|m| is_system(m))
+            .cloned()
+            .collect();
+        out.push(context_summary_message(summary));
+        out.extend(
+            self.messages[tail_start..]
+                .iter()
+                .filter(|m| !is_frame(m))
+                .cloned(),
+        );
+        self.messages = out;
     }
 
+    /// The cut a compaction with `keep_tokens` would make on the current
+    /// context (`None` = nothing lies outside the keep range). The one
+    /// source both [`Self::resolve_keep_tokens`] and
+    /// [`Self::request_compaction`] derive the cut from.
+    pub fn compaction_split(&self, keep_tokens: u32) -> Option<CompactionSplit> {
+        compaction_split(&self.messages, keep_tokens)
+    }
+
+    /// The keep budget a compaction on this context should use: the
+    /// configured partial budget when at least two rows lie outside it,
+    /// else `0` (a full compaction) when that would summarize at least two
+    /// rows. The fallback keeps an explicit `/compact` useful on a short
+    /// session and lets a single oversized round drop below the auto
+    /// threshold. `None` = nothing to compact. Manual and auto compaction
+    /// share this policy; a head of fewer than two rows is never summarized.
+    pub fn resolve_keep_tokens(&self, keep_tokens: u32) -> Option<u32> {
+        let viable = |k: u32| self.compaction_split(k).is_some_and(|s| s.head_rows >= 2);
+        if viable(keep_tokens) {
+            Some(keep_tokens)
+        } else if viable(0) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Summarize the head of the context (everything outside the newest
+    /// `keep_tokens` — see [`compaction_split`]) into a replacement for the
+    /// context. Only the head is sent to the model: the kept tail stays
+    /// verbatim in the context and the request shrinks with it. On success
+    /// the event carries `kept_rows`, the tail length the consumer must
+    /// leave active in storage and pass to [`Self::apply_compaction`].
     pub fn request_compaction(
         &self,
         event_tx: CoreEventTx,
         session_id: String,
+        keep_tokens: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = self.client.clone();
         let model = self.model.clone();
         let max_tokens = self.max_tokens;
 
-        let conversation: Vec<SharedMessage> = self
-            .messages
+        let Some(split) = self.compaction_split(keep_tokens) else {
+            return Err("没有可压缩的旧消息".into());
+        };
+
+        let conversation: Vec<SharedMessage> = self.messages[..split.tail_start]
             .iter()
             .filter(|m| {
                 !matches!(
@@ -591,6 +655,7 @@ impl Agent {
                             summary,
                             session_id,
                             usage,
+                            kept_rows: split.kept_rows,
                         });
                     }
                 }

@@ -69,8 +69,8 @@ subagent delegation, and custom slash commands.
   `agents_md.rs`, `utils.rs`.
 - `prompts/` — `include_str!` templates; `build_system_prompt()` is the only assembler.
 - `permission/` — rules + `shell_scan.rs` + `shell_readonly.rs` + `shell_arity.rs`.
-- `config/` — `~/.hailux/config.toml` (providers/models, `compact_threshold`, `[retry]`,
-  `reasoning_effort`, `[session]`); `model_discovery.rs` for `GET /models`.
+- `config/` — `~/.hailux/config.toml` (providers/models, `compact_threshold`, `compact_keep_tokens`,
+  `[retry]`, `reasoning_effort`, `[session]`); `model_discovery.rs` for `GET /models`.
 - `mcp/` — `rmcp` client for `~/.hailux/mcp.toml` (stdio + http).
 - `storage/db/` — SQLite history + `migrations/`; `updater.rs` — GitHub-release self-update;
   `share/` — single-file HTML session export.
@@ -129,6 +129,14 @@ Cross-file invariants — no single file shows them:
 9. **Storage**: schema changes are new files in `migrations/` (sqlx checksums — never edit a
    shipped one); every query that rebuilds the model context filters `compacted = 0`.
 10. **System prompt**: only `prompts::build_system_prompt()` assembles it — never hand-assemble it elsewhere.
+11. **Compaction split**: `agent/agent/messages.rs::compaction_split` (in-memory: `[system] + optional
+    summary + active rows`) and `storage::mark_messages_compacted(keep_recent)` (DB) must agree — the
+    in-memory tail and the `compacted = 0` rows are 1:1, so consumers pass the event's `kept_rows` to
+    both `apply_compaction` and the storage call. The summary is never a row: it lives on
+    `sessions.compact_summary` and is built only by `agent::context_summary_message`.
+    The keep budget is decided in one place: `Config::compact_keep_tokens_for(window)` (capped at a
+    quarter of the window) → `Agent::resolve_keep_tokens` (partial when ≥ 2 rows lie outside, else
+    full, else refuse). TUI and Web, manual and auto, all go through it — never re-derive the policy.
 
 ## Intentional — Don't "Fix"
 

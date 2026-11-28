@@ -15,9 +15,10 @@
 //! fallback.
 //!
 //! Subsessions (parent/child rows) back subagent isolation. Compaction marks
-//! rows `compacted = 1` (never deletes) and stores the summary on the
-//! session; every query that rebuilds the model context must filter
-//! `compacted = 0`.
+//! the oldest active rows `compacted = 1` (never deletes; the newest
+//! `keep_recent` rows stay active as the verbatim tail) and stores the
+//! summary on the session; every query that rebuilds the model context must
+//! filter `compacted = 0` — the summary is placed right before those rows.
 
 use chrono::Local;
 use color_eyre::Result;

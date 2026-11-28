@@ -188,8 +188,11 @@ impl ChatSession {
         self.agent.interject_slot()
     }
 
-    pub fn apply_compaction_result(&mut self, summary: &str) {
-        self.agent.apply_compaction(summary);
+    /// `kept_rows` = the tail length reported by the compaction event (see
+    /// `Agent::apply_compaction`; the runner passes the same number to
+    /// `mark_messages_compacted`).
+    pub fn apply_compaction_result(&mut self, summary: &str, kept_rows: usize) {
+        self.agent.apply_compaction(summary, kept_rows);
     }
 
     pub fn sync_messages(&mut self, messages: Vec<crate::agent::models::SharedMessage>) {
@@ -223,7 +226,8 @@ impl ChatSession {
     }
 
     /// Switch sessions: load permission rules + rebuild the agent context
-    /// (system prompt + compaction summary + active messages)
+    /// (system prompt + compaction summary + active messages — the verbatim
+    /// tail the last compaction left in place)
     pub async fn switch_session(&mut self, session_id: &str) -> Result<Vec<StoredMessage>> {
         self.set_current_session(Some(session_id.to_string()));
         self.agent
@@ -281,17 +285,11 @@ impl ChatSession {
                 .into(),
             ));
         }
+        // The summary is not a row: it is placed right before the active
+        // rows, which is exactly "after the last compacted row" because
+        // compaction only ever marks a prefix of the active range
         if let Some(ref summary) = compact_summary {
-            final_messages.push(std::sync::Arc::new(
-                async_openai::types::chat::ChatCompletionRequestUserMessage {
-                    content:
-                        async_openai::types::chat::ChatCompletionRequestUserMessageContent::Text(
-                            format!("[Context Summary]\n{}", summary),
-                        ),
-                    name: None,
-                }
-                .into(),
-            ));
+            final_messages.push(crate::agent::context_summary_message(summary));
         }
         final_messages.extend(chat_messages);
         self.agent.sync_messages(final_messages);
@@ -371,11 +369,19 @@ impl ChatSession {
         &self,
         tx: CoreEventTx,
         session_id: String,
+        keep_tokens: u32,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.agent.request_compaction(tx, session_id)
+        self.agent.request_compaction(tx, session_id, keep_tokens)
     }
 
-    pub fn messages_excluding_system_count(&self) -> usize {
+    /// The keep budget a compaction should use on the current context
+    /// (`None` = nothing to compact); see `Agent::resolve_keep_tokens`.
+    pub fn resolve_keep_tokens(&self, keep_tokens: u32) -> Option<u32> {
+        self.agent.resolve_keep_tokens(keep_tokens)
+    }
+
+    #[cfg(test)]
+    fn messages_excluding_system_count(&self) -> usize {
         self.agent.messages_excluding_system_count()
     }
 }
@@ -525,9 +531,13 @@ mod tests {
         session.switch_session(&a).await.unwrap();
         assert!(session.agent().plan_context());
 
-        // Compaction wipes every row carrying reminders from the rebuilt
-        // context — nothing left to countermand, so the flag must clear
-        session.storage().mark_messages_compacted(&a).await.unwrap();
+        // Full compaction wipes every row carrying reminders from the
+        // rebuilt context — nothing left to countermand, so the flag must clear
+        session
+            .storage()
+            .mark_messages_compacted(&a, 0)
+            .await
+            .unwrap();
         session.switch_session(&a).await.unwrap();
         assert!(!session.agent().plan_context());
 

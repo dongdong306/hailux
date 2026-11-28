@@ -108,7 +108,9 @@ pub(super) async fn run_chat_task(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let resolved = state.manager.resolved();
-    let compact_threshold = state.manager.cfg().compact_threshold;
+    let cfg = state.manager.cfg();
+    let compact_threshold = cfg.compact_threshold;
+    let compact_keep_tokens = cfg.compact_keep_tokens_for(resolved.context_window);
     let registry = state.registry.clone();
     let _permit = permit;
     let mut guard = RunFinishGuard::new(bus.clone(), registry.clone(), session_id.clone());
@@ -483,6 +485,7 @@ pub(super) async fn run_chat_task(
                         last_prompt + last_completion,
                         resolved.context_window,
                         compact_threshold,
+                        compact_keep_tokens,
                     )
                     .await
                     {
@@ -504,16 +507,21 @@ pub(super) async fn run_chat_task(
                     summary,
                     session_id: compact_sid,
                     usage,
+                    kept_rows,
                 } => {
-                    let compacted_count = session
+                    // The in-memory tail (kept_rows) stays active in storage;
+                    // every other active row is what this run compacted
+                    let total_active = session
                         .storage()
                         .count_active_messages(&compact_sid)
                         .await
                         .unwrap_or(0) as usize;
+                    let kept_rows = kept_rows.min(total_active);
+                    let compacted_count = total_active - kept_rows;
                     // Post-compaction context estimate (align with TUI: context_prompt - compact_prompt + compact_completion)
                     let mut context_tokens: Option<u32> = None;
                     if compact_sid == session_id {
-                        session.apply_compaction_result(&summary);
+                        session.apply_compaction_result(&summary, kept_rows);
                         if let Some(u) = usage {
                             let estimated = last_prompt
                                 .saturating_sub(u.prompt_tokens)
@@ -524,12 +532,13 @@ pub(super) async fn run_chat_task(
                     // Publish before persisting — same ordering rule as AgentComplete
                     bus.publish(ServerEvent::CompactComplete {
                         compacted_count,
+                        kept_count: kept_rows,
                         total_ms: compact_started.elapsed().as_millis() as u64,
                         context_tokens,
                     });
                     let _ = session
                         .storage()
-                        .mark_messages_compacted(&compact_sid)
+                        .mark_messages_compacted(&compact_sid, kept_rows)
                         .await;
                     let _ = session
                         .storage()
@@ -604,14 +613,21 @@ pub(super) async fn run_compact_task(
         return;
     }
 
-    if session.messages_excluding_system_count() < 4 {
+    // Same pre-check as the TUI: the configured budget (capped to the
+    // window), falling back to a full compaction when nothing lies outside
+    // it; fewer than two rows to summarize means there is nothing to do
+    let keep_tokens = state
+        .manager
+        .cfg()
+        .compact_keep_tokens_for(state.manager.resolved().context_window);
+    let Some(keep_tokens) = session.resolve_keep_tokens(keep_tokens) else {
         bus.publish(ServerEvent::Notice {
             text: "消息太少，无需压缩".to_string(),
         });
         session.unbind_event_channel();
         guard.finish();
         return;
-    }
+    };
 
     // Align with TUI compact_conversation: first emit a compaction status line
     // (CompactStreaming); the summary stream is not shown and the whole line is
@@ -622,7 +638,7 @@ pub(super) async fn run_compact_task(
     });
     let (tx, mut rx) = create_core_event_channel();
     session.bind_event_channel(tx.clone());
-    if let Err(e) = session.request_compaction(tx.clone(), session_id.clone()) {
+    if let Err(e) = session.request_compaction(tx.clone(), session_id.clone(), keep_tokens) {
         bus.publish(ServerEvent::Error {
             message: e.to_string(),
         });
@@ -640,16 +656,21 @@ pub(super) async fn run_compact_task(
                 summary,
                 session_id: sid,
                 usage,
+                kept_rows,
             } => {
-                let compacted_count = session
+                // The in-memory tail (kept_rows) stays active in storage;
+                // every other active row is what this run compacted
+                let total_active = session
                     .storage()
                     .count_active_messages(&sid)
                     .await
                     .unwrap_or(0) as usize;
+                let kept_rows = kept_rows.min(total_active);
+                let compacted_count = total_active - kept_rows;
                 // Post-compaction context estimate (align with TUI: session_prompt - compact_prompt + compact_completion)
                 let mut context_tokens: Option<u32> = None;
                 if sid == session_id {
-                    session.apply_compaction_result(&summary);
+                    session.apply_compaction_result(&summary, kept_rows);
                     // Refine the session usage estimate using the compaction request's own usage
                     if let (Some(u), Ok((pt, _))) =
                         (usage, session.storage().get_session_usage(&sid).await)
@@ -663,10 +684,14 @@ pub(super) async fn run_compact_task(
                 // Publish before persisting — same ordering rule as AgentComplete
                 bus.publish(ServerEvent::CompactComplete {
                     compacted_count,
+                    kept_count: kept_rows,
                     total_ms: compact_started.elapsed().as_millis() as u64,
                     context_tokens,
                 });
-                let _ = session.storage().mark_messages_compacted(&sid).await;
+                let _ = session
+                    .storage()
+                    .mark_messages_compacted(&sid, kept_rows)
+                    .await;
                 let _ = session.storage().set_compact_summary(&sid, &summary).await;
                 if sid == session_id
                     && let Some(ctx) = context_tokens
@@ -814,7 +839,10 @@ fn finalize_thinking(thinking_started: &mut Option<Instant>, think_total_ms: &mu
     }
 }
 
-/// Start compaction when over the threshold (returns true = started; the caller keeps consuming events)
+/// Start compaction when over the threshold (returns true = started; the caller keeps consuming events).
+/// `keep_tokens` is the configured budget (already capped to the window);
+/// `resolve_keep_tokens` applies the same partial-first/full-fallback policy
+/// as the TUI, so both surfaces refuse the same contexts.
 async fn maybe_start_compaction(
     session: &mut ChatSession,
     core_tx: &CoreEventTx,
@@ -822,13 +850,17 @@ async fn maybe_start_compaction(
     total_context: u32,
     context_window: u32,
     compact_threshold: f32,
+    keep_tokens: u32,
 ) -> bool {
     let threshold = (context_window as f32 * compact_threshold) as u32;
     if total_context <= threshold {
         return false;
     }
+    let Some(keep_tokens) = session.resolve_keep_tokens(keep_tokens) else {
+        return false;
+    };
     session
-        .request_compaction(core_tx.clone(), session_id.to_string())
+        .request_compaction(core_tx.clone(), session_id.to_string(), keep_tokens)
         .is_ok()
 }
 
