@@ -53,6 +53,9 @@ pub enum Message {
     },
     CompactMarker {
         compacted_count: usize,
+        /// Messages kept verbatim after the summary; live only (history
+        /// restore computes the count from rows and shows none)
+        kept_count: Option<usize>,
         total_ms: Option<u64>,
     },
     CompactStreaming(String),

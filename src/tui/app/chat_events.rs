@@ -238,13 +238,18 @@ impl App {
                 let threshold =
                     (self.resolved.context_window as f32 * self.config.compact_threshold) as u32;
                 if total_context > threshold {
-                    self.drain_after_compact = true;
                     let pct = (self.config.compact_threshold * 100.0) as u32;
-                    self.compact_conversation(Some(&format!(
-                        "上下文 token 已达 {}%，自动压缩",
-                        pct
-                    )))
-                    .await?;
+                    // A compaction that never starts must still drain, or the
+                    // queue stalls (drain_after_compact would never be consumed)
+                    self.drain_after_compact = self
+                        .compact_conversation(Some(&format!(
+                            "上下文 token 已达 {}%，自动压缩",
+                            pct
+                        )))
+                        .await?;
+                    if !self.drain_after_compact {
+                        self.drain_queue().await?;
+                    }
                 } else if status == TaskStatus::Completed {
                     self.drain_queue().await?;
                 }
@@ -495,19 +500,25 @@ impl App {
                 summary,
                 session_id,
                 usage,
+                kept_rows,
             } => {
                 let compact_session = self.current_session_id.as_deref() == Some(&session_id);
 
-                let compacted_count =
-                    self.storage.count_active_messages(&session_id).await? as usize;
+                // The in-memory tail (kept_rows) stays active in storage; every
+                // other active row is what this run compacted
+                let total_active = self.storage.count_active_messages(&session_id).await? as usize;
+                let kept_rows = kept_rows.min(total_active);
+                let compacted_count = total_active - kept_rows;
 
-                self.storage.mark_messages_compacted(&session_id).await?;
+                self.storage
+                    .mark_messages_compacted(&session_id, kept_rows)
+                    .await?;
                 self.storage
                     .set_compact_summary(&session_id, &summary)
                     .await?;
 
                 if compact_session {
-                    self.agent.apply_compaction(&summary);
+                    self.agent.apply_compaction(&summary, kept_rows);
 
                     self.timing.finish(Instant::now());
                     let total_ms = self.timing.last_total_ms;
@@ -527,6 +538,7 @@ impl App {
 
                     self.replace_trailing_compact_streaming(Message::CompactMarker {
                         compacted_count,
+                        kept_count: Some(kept_rows),
                         total_ms,
                     });
 
@@ -553,6 +565,13 @@ impl App {
                 self.is_processing = false;
                 self.input.set_processing(false);
                 self.render.dirty = true;
+                // Same reason as a compaction that never started: a failed
+                // one must not leave the queued interjections waiting on a
+                // drain that would only fire after some later compaction
+                if self.drain_after_compact {
+                    self.drain_after_compact = false;
+                    self.drain_queue().await?;
+                }
             }
             // Permission requests are enqueued at the top of App::handle_event and never reach here
             CoreEvent::PermissionRequest { .. } => {}
@@ -942,28 +961,33 @@ impl App {
         Ok(())
     }
 
-    pub(super) async fn compact_conversation(&mut self, auto_reason: Option<&str>) -> Result<()> {
+    /// Start a compaction run; `false` = nothing to compact (the user was
+    /// told) or the start failed. The verbatim tail is budgeted by
+    /// `compact_keep_tokens` (round-aligned, capped to the context window);
+    /// `Agent::resolve_keep_tokens` falls back to a full compaction when
+    /// nothing lies outside the budget, so `/compact` still squashes a short
+    /// session and a single oversized round can still drop below the
+    /// threshold.
+    pub(super) async fn compact_conversation(&mut self, auto_reason: Option<&str>) -> Result<bool> {
         if self.is_processing {
-            return Ok(());
+            return Ok(false);
         }
 
-        let non_system_count = self.agent.messages_excluding_system_count();
-        // Compaction is pointless with fewer than 4 non-system messages (under 2 conversation rounds)
-        if non_system_count < 4 {
+        let keep_tokens = self
+            .config
+            .compact_keep_tokens_for(self.resolved.context_window);
+        let Some(keep_tokens) = self.agent.resolve_keep_tokens(keep_tokens) else {
             self.messages
                 .push(Message::Agent("消息太少，无需压缩".to_string()));
             self.render.dirty = true;
-            return Ok(());
-        }
+            return Ok(false);
+        };
 
-        let session_id = match &self.current_session_id {
-            Some(id) => id.clone(),
-            None => {
-                self.messages
-                    .push(Message::Agent("无活跃会话，无法压缩".to_string()));
-                self.render.dirty = true;
-                return Ok(());
-            }
+        let Some(session_id) = self.current_session_id.clone() else {
+            self.messages
+                .push(Message::Agent("无活跃会话，无法压缩".to_string()));
+            self.render.dirty = true;
+            return Ok(false);
         };
 
         self.is_processing = true;
@@ -981,13 +1005,14 @@ impl App {
         self.render.dirty = true;
 
         let tx = self.core_tx.clone();
-        if let Err(e) = self.agent.request_compaction(tx, session_id) {
+        if let Err(e) = self.agent.request_compaction(tx, session_id, keep_tokens) {
             self.replace_trailing_compact_streaming(Message::Agent(format!("[压缩失败: {}]", e)));
             self.timing.abort();
             self.is_processing = false;
             self.input.set_processing(false);
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Optimistic interjection bubbles at the tail are transparent: new

@@ -13,8 +13,9 @@
 //! `POST /api/models/apply-discovered`); a fetch never switches the main
 //! model and already-present rows win.
 //!
-//! Also holds `compact_threshold`, `[retry]`, `reasoning_effort` and
-//! `[session]` (`max_concurrent_runs` — the web's global run cap).
+//! Also holds `compact_threshold` / `compact_keep_tokens`, `[retry]`,
+//! `reasoning_effort` and `[session]` (`max_concurrent_runs` — the web's
+//! global run cap).
 
 use async_openai::config::OpenAIConfig;
 use color_eyre::{Result, eyre::Context, eyre::ContextCompat};
@@ -55,6 +56,12 @@ pub struct Config {
     /// Auto-compaction threshold (0.0-1.0); compaction triggers once context token usage exceeds this ratio
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: f32,
+    /// Verbatim tail kept across compactions, budgeted in estimated tokens
+    /// and cut on round boundaries; older messages are summarized.
+    /// `0` summarizes everything. Capped at a quarter of the model's
+    /// context window (see [`Config::compact_keep_tokens_for`]).
+    #[serde(default = "default_compact_keep_tokens")]
+    pub compact_keep_tokens: u32,
     /// Permission rules
     #[serde(default)]
     pub permission: PermissionConfig,
@@ -78,6 +85,7 @@ impl Default for Config {
             main_model: String::new(),
             providers: BTreeMap::new(),
             compact_threshold: default_compact_threshold(),
+            compact_keep_tokens: default_compact_keep_tokens(),
             permission: PermissionConfig::default(),
             retry: RetryConfigToml::default(),
             reasoning_effort: ReasoningEffort::default(),
@@ -91,9 +99,22 @@ fn default_compact_threshold() -> f32 {
     0.75
 }
 
+fn default_compact_keep_tokens() -> u32 {
+    15_000
+}
+
 // ── Core methods ─────────────────────────────────────────────
 
 impl Config {
+    /// The compaction keep budget for a model with `context_window` tokens:
+    /// the configured value, capped at a quarter of the window. The flat
+    /// default suits 128K-class models; on a 32K model it would keep half
+    /// the window verbatim and compaction could never get far below the
+    /// threshold again.
+    pub fn compact_keep_tokens_for(&self, context_window: u32) -> u32 {
+        self.compact_keep_tokens.min(context_window / 4)
+    }
+
     /// Display name of a provider
     fn provider_display_name(&self, pid: &str) -> String {
         if let Some(def) = providers::find_provider_def(pid) {

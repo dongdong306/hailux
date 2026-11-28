@@ -132,13 +132,26 @@ impl ChatStorage {
         Ok(row.0)
     }
 
-    /// Mark all uncompacted messages in a session as compacted.
-    pub async fn mark_messages_compacted(&self, session_id: &str) -> Result<()> {
-        sqlx::query("UPDATE messages SET compacted = 1 WHERE session_id = ? AND compacted = 0")
-            .bind(session_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// Mark the active rows outside the newest `keep_recent` ones as
+    /// compacted (the summary covers exactly those rows; the kept tail stays
+    /// `compacted = 0`, so a rebuild places the summary before it).
+    /// `keep_recent = 0` marks everything = a full compaction. Returns the
+    /// number of rows marked. `keep_recent` must be the `kept_rows` of the
+    /// compaction split: the in-memory tail and the active rows are 1:1.
+    pub async fn mark_messages_compacted(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE messages SET compacted = 1 WHERE session_id = ? AND compacted = 0 AND id NOT IN (SELECT id FROM messages WHERE session_id = ? AND compacted = 0 ORDER BY id DESC LIMIT ?)",
+        )
+        .bind(session_id)
+        .bind(session_id)
+        .bind(keep_recent as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Set the compaction summary.

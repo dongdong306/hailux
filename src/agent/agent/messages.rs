@@ -3,10 +3,13 @@ use std::sync::Arc;
 
 use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessage,
+    ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
+    ChatCompletionRequestDeveloperMessageContent, ChatCompletionRequestDeveloperMessageContentPart,
     ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
+    ChatCompletionRequestSystemMessageContent, ChatCompletionRequestSystemMessageContentPart,
     ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
-    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
-    ChatCompletionRequestUserMessageContentPart, ImageUrl,
+    ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessage,
+    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart, ImageUrl,
 };
 
 use crate::agent::media::Attachment;
@@ -277,6 +280,245 @@ pub(super) fn strip_media_for_compaction(msg: &SharedMessage) -> SharedMessage {
             name: u.name.clone(),
         }
         .into(),
+    )
+}
+
+// ── Compaction: summary message, split, token estimate ──────────────────
+
+/// Leading text of the synthesized summary message. The summary is not a
+/// stored row (it lives on `sessions.compact_summary`), so every rebuild
+/// path and `apply_compaction` must build it through
+/// [`context_summary_message`]; the compaction split recognizes it by this
+/// prefix.
+pub const CONTEXT_SUMMARY_PREFIX: &str = "[Context Summary]\n";
+
+/// The summary as handed to the model: a User message, so every provider
+/// accepts it right after the system prompt and before any assistant round.
+pub fn context_summary_message(summary: &str) -> SharedMessage {
+    Arc::new(
+        ChatCompletionRequestUserMessage {
+            content: ChatCompletionRequestUserMessageContent::Text(format!(
+                "{CONTEXT_SUMMARY_PREFIX}{summary}"
+            )),
+            name: None,
+        }
+        .into(),
+    )
+}
+
+/// Whether `msg` is the synthesized summary message.
+pub(super) fn is_context_summary(msg: &SharedMessage) -> bool {
+    matches!(
+        msg.as_ref(),
+        CompatibleChatCompletionRequestMessage::User(u)
+            if matches!(&u.content, ChatCompletionRequestUserMessageContent::Text(t) if t.starts_with(CONTEXT_SUMMARY_PREFIX))
+    )
+}
+
+/// Where a partial compaction cuts the context (indices into the list given
+/// to [`compaction_split`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionSplit {
+    /// Index of the first kept message: `..tail_start` leaves the context
+    /// (summarized), `tail_start..` stays verbatim.
+    pub tail_start: usize,
+    /// Persisted rows leaving the context — the caller marks exactly these
+    /// compacted. The system prompt and the old summary are not rows and do
+    /// not count.
+    pub head_rows: usize,
+    /// Messages kept verbatim — the same number of rows must stay active
+    /// (the in-memory tail and the `compacted = 0` rows are 1:1).
+    pub kept_rows: usize,
+}
+
+/// Whether `i` may start the kept tail. The unit is a *round*, not a user
+/// turn: a cut falls before a real user message, or before an assistant
+/// tool-call round that continues after tool results — so a user message and
+/// its first reply, or tool results and the answer that closes their round,
+/// are never split. A User message right after a Tool message is the
+/// synthesized tool-attachment message (or a post-interrupt interjection):
+/// it stays with the round above it.
+///
+/// `i > 0`: [`compaction_split`] passes the first body index itself (every
+/// round after it starts later), so the cut never depends on index 0.
+fn is_round_start(messages: &[SharedMessage], i: usize) -> bool {
+    let prev_is_tool = matches!(
+        messages[i - 1].as_ref(),
+        CompatibleChatCompletionRequestMessage::Tool(_)
+    );
+    match messages[i].as_ref() {
+        CompatibleChatCompletionRequestMessage::User(_) => !prev_is_tool,
+        CompatibleChatCompletionRequestMessage::Assistant(a) => {
+            a.base.tool_calls.is_some() && prev_is_tool
+        }
+        _ => false,
+    }
+}
+
+/// Split the context for a partial compaction: the newest rounds up to
+/// `keep_tokens` (estimated, round-aligned; the last round is always kept
+/// whole even when it alone exceeds the budget) stay verbatim, everything
+/// before them is summarized. `keep_tokens == 0` summarizes everything (the
+/// legacy full compaction). `None` = nothing lies outside the keep range.
+///
+/// The system prompt and a leading summary message always belong to the
+/// summarized head. Pure: `request_compaction` and `apply_compaction` must
+/// derive the same cut from the same list.
+pub fn compaction_split(messages: &[SharedMessage], keep_tokens: u32) -> Option<CompactionSplit> {
+    let has_system = matches!(
+        messages.first(),
+        Some(m) if matches!(m.as_ref(), CompatibleChatCompletionRequestMessage::System(_))
+    );
+    let start = usize::from(has_system);
+    let body_start =
+        start + usize::from(start < messages.len() && is_context_summary(&messages[start]));
+    if body_start >= messages.len() {
+        return None;
+    }
+    if keep_tokens == 0 {
+        return Some(CompactionSplit {
+            tail_start: messages.len(),
+            head_rows: messages.len() - body_start,
+            kept_rows: 0,
+        });
+    }
+    let starts: Vec<usize> = (body_start..messages.len())
+        .filter(|&i| i == body_start || is_round_start(messages, i))
+        .collect();
+    let mut acc: u32 = 0;
+    let mut tail_start = messages.len();
+    for (k, &s) in starts.iter().enumerate().rev() {
+        let end = starts.get(k + 1).copied().unwrap_or(messages.len());
+        let round: u32 = messages[s..end].iter().map(estimate_tokens).sum();
+        // The newest round is kept unconditionally: round integrity beats the budget
+        if tail_start < messages.len() && acc.saturating_add(round) > keep_tokens {
+            break;
+        }
+        acc += round;
+        tail_start = s;
+    }
+    if tail_start <= body_start {
+        return None;
+    }
+    Some(CompactionSplit {
+        tail_start,
+        head_rows: tail_start - body_start,
+        kept_rows: messages.len() - tail_start,
+    })
+}
+
+/// Flat token cost charged per image part in the compaction budget
+/// (provider-dependent; a middle-of-the-road figure).
+const EST_IMAGE_TOKENS: u32 = 1024;
+/// Per-message framing overhead (role, JSON envelope).
+const EST_MESSAGE_OVERHEAD: u32 = 4;
+
+/// Rough token estimate for the compaction budget only — never surfaced as
+/// usage. CJK code points count as one token each, every four other code
+/// points as one; image parts carry a flat cost. Everything serialized into
+/// the request counts: text, tool-call names/arguments, tool results and
+/// `reasoning_content`.
+pub(super) fn estimate_tokens(msg: &SharedMessage) -> u32 {
+    let mut cjk = 0u32;
+    let mut other = 0u32;
+    let mut images = 0u32;
+    let mut add = |s: &str| {
+        for c in s.chars() {
+            if is_cjk(c) {
+                cjk += 1;
+            } else {
+                other += 1;
+            }
+        }
+    };
+    match msg.as_ref() {
+        CompatibleChatCompletionRequestMessage::User(u) => match &u.content {
+            ChatCompletionRequestUserMessageContent::Text(t) => add(t),
+            ChatCompletionRequestUserMessageContent::Array(parts) => {
+                for p in parts {
+                    match p {
+                        ChatCompletionRequestUserMessageContentPart::Text(t) => add(&t.text),
+                        // Images and any other binary part (audio, file) carry the flat cost
+                        _ => images += 1,
+                    }
+                }
+            }
+        },
+        CompatibleChatCompletionRequestMessage::Assistant(a) => {
+            match &a.base.content {
+                Some(ChatCompletionRequestAssistantMessageContent::Text(t)) => add(t),
+                Some(ChatCompletionRequestAssistantMessageContent::Array(parts)) => {
+                    for p in parts {
+                        match p {
+                            ChatCompletionRequestAssistantMessageContentPart::Text(t) => {
+                                add(&t.text)
+                            }
+                            ChatCompletionRequestAssistantMessageContentPart::Refusal(r) => {
+                                add(&r.refusal)
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if let Some(tcs) = &a.base.tool_calls {
+                for tc in tcs {
+                    match tc {
+                        ChatCompletionMessageToolCalls::Function(f) => {
+                            add(&f.function.name);
+                            add(&f.function.arguments);
+                        }
+                        ChatCompletionMessageToolCalls::Custom(c) => {
+                            add(&c.custom_tool.name);
+                            add(&c.custom_tool.input);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = &a.reasoning_content {
+                add(r);
+            }
+        }
+        CompatibleChatCompletionRequestMessage::Tool(t) => match &t.content {
+            ChatCompletionRequestToolMessageContent::Text(s) => add(s),
+            ChatCompletionRequestToolMessageContent::Array(parts) => {
+                for ChatCompletionRequestToolMessageContentPart::Text(t) in parts {
+                    add(&t.text);
+                }
+            }
+        },
+        CompatibleChatCompletionRequestMessage::System(s) => match &s.content {
+            ChatCompletionRequestSystemMessageContent::Text(t) => add(t),
+            ChatCompletionRequestSystemMessageContent::Array(parts) => {
+                for ChatCompletionRequestSystemMessageContentPart::Text(t) in parts {
+                    add(&t.text);
+                }
+            }
+        },
+        CompatibleChatCompletionRequestMessage::Developer(d) => match &d.content {
+            ChatCompletionRequestDeveloperMessageContent::Text(t) => add(t),
+            ChatCompletionRequestDeveloperMessageContent::Array(parts) => {
+                for ChatCompletionRequestDeveloperMessageContentPart::Text(t) in parts {
+                    add(&t.text);
+                }
+            }
+        },
+        CompatibleChatCompletionRequestMessage::Function(f) => {
+            if let Some(c) = &f.content {
+                add(c);
+            }
+        }
+    }
+    EST_MESSAGE_OVERHEAD + cjk + other.div_ceil(4) + images * EST_IMAGE_TOKENS
+}
+
+/// CJK ideographs, kana, hangul and CJK/fullwidth punctuation: roughly one
+/// token per code point on the providers in use.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
     )
 }
 

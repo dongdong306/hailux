@@ -46,6 +46,10 @@ pub(super) fn config_to_toml(config: &Config) -> Result<String> {
         "compact_threshold".into(),
         toml::Value::Float(config.compact_threshold as f64),
     );
+    root.insert(
+        "compact_keep_tokens".into(),
+        toml::Value::Integer(config.compact_keep_tokens as i64),
+    );
 
     // Reasoning effort: omitted when equal to the default, keeping the config file minimal
     if config.reasoning_effort != ReasoningEffort::default() {

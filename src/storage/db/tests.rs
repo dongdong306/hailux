@@ -349,7 +349,7 @@ async fn mark_compacted_sets_all_uncompacted() {
         .await
         .unwrap();
 
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
 
     let msgs = storage.load_messages(&sid).await.unwrap();
     assert!(msgs.iter().all(|m| m.compacted));
@@ -363,17 +363,56 @@ async fn mark_compacted_only_affects_uncompacted() {
         .append_message(&sid, &make_message(MessageRole::User, "old"))
         .await
         .unwrap();
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
     storage
         .append_message(&sid, &make_message(MessageRole::User, "new"))
         .await
         .unwrap();
 
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
 
     let msgs = storage.load_messages(&sid).await.unwrap();
     assert!(msgs.iter().all(|m| m.compacted));
     assert_eq!(msgs.len(), 2);
+}
+
+/// Partial compaction: only the oldest active rows outside the newest
+/// `keep_recent` leave the context; the kept tail stays `compacted = 0` so a
+/// rebuild places the summary right before it.
+#[tokio::test]
+async fn mark_compacted_keeps_newest_rows_active() {
+    let storage = ChatStorage::new_in_memory().await.unwrap();
+    let sid = storage.create_session("m", "/tmp").await.unwrap();
+    for i in 0..5 {
+        storage
+            .append_message(&sid, &make_message(MessageRole::User, &format!("m{i}")))
+            .await
+            .unwrap();
+    }
+
+    let marked = storage.mark_messages_compacted(&sid, 2).await.unwrap();
+    assert_eq!(marked, 3, "five active rows minus the two kept");
+    let all = storage.load_messages(&sid).await.unwrap();
+    assert!(all[..3].iter().all(|m| m.compacted));
+    assert!(all[3..].iter().all(|m| !m.compacted));
+    let active = storage.load_active_messages(&sid).await.unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m3", "m4"]
+    );
+
+    // A later partial compaction only touches rows still active
+    let marked = storage.mark_messages_compacted(&sid, 1).await.unwrap();
+    assert_eq!(marked, 1);
+    // Keeping more than there is: nothing marked, no error
+    let marked = storage.mark_messages_compacted(&sid, 10).await.unwrap();
+    assert_eq!(marked, 0);
+    let active = storage.load_active_messages(&sid).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].content, "m4");
 }
 
 #[tokio::test]
@@ -402,7 +441,7 @@ async fn load_active_excludes_compacted() {
         .await
         .unwrap();
 
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
     storage
         .append_message(&sid, &make_message(MessageRole::User, "u2"))
         .await
@@ -445,13 +484,13 @@ async fn multiple_compactions_active_messages() {
         .append_message(&sid, &make_message(MessageRole::User, "u1"))
         .await
         .unwrap();
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
 
     storage
         .append_message(&sid, &make_message(MessageRole::Assistant, "a1"))
         .await
         .unwrap();
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
 
     storage
         .append_message(&sid, &make_message(MessageRole::User, "u2"))
@@ -511,7 +550,7 @@ async fn repair_skips_compacted_dangling_tool_calls() {
         .append_message(&sid, &make_assistant_with_tool_calls(&["call_old"]))
         .await
         .unwrap();
-    storage.mark_messages_compacted(&sid).await.unwrap();
+    storage.mark_messages_compacted(&sid, 0).await.unwrap();
 
     // Active range: dangling call_live
     storage

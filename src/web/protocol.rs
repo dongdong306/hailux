@@ -89,7 +89,11 @@ pub enum ServerEvent {
         text: String,
     },
     CompactComplete {
+        /// Rows that left the context in this compaction (the summarized head)
         compacted_count: usize,
+        /// Messages kept verbatim after the summary (live only; history
+        /// restore derives the boundary from rows)
+        kept_count: usize,
         /// Compaction duration (ms)
         total_ms: u64,
         /// Estimated context tokens after compaction (align with TUI set_session_usage(estimated, 0);

@@ -13,8 +13,8 @@ use async_openai::types::chat::{
 };
 
 use super::messages::{
-    TOOL_ATTACHMENT_NOTE_FALLBACK, build_user_message, ensure_tool_call_parity,
-    sanitize_messages_for_request, tool_attachment_note,
+    TOOL_ATTACHMENT_NOTE_FALLBACK, build_user_message, compaction_split, context_summary_message,
+    ensure_tool_call_parity, estimate_tokens, sanitize_messages_for_request, tool_attachment_note,
 };
 use super::stream::{AgentStreamState, PartialToolCall};
 use crate::agent::media::Attachment;
@@ -58,7 +58,7 @@ fn apply_compaction_keeps_system_adds_summary() {
         .into(),
     ));
 
-    agent.apply_compaction("这是摘要");
+    agent.apply_compaction("这是摘要", 0);
 
     assert_eq!(agent.messages.len(), 2);
     assert!(matches!(
@@ -81,7 +81,7 @@ fn apply_compaction_keeps_system_adds_summary() {
 #[test]
 fn apply_compaction_without_system() {
     let mut agent = make_test_agent();
-    agent.apply_compaction("摘要");
+    agent.apply_compaction("摘要", 0);
     assert_eq!(agent.messages.len(), 1);
     assert!(matches!(
         agent.messages[0].as_ref(),
@@ -93,7 +93,7 @@ fn apply_compaction_without_system() {
 fn apply_compaction_then_append() {
     let mut agent = make_test_agent();
     agent.set_system_prompt("sys");
-    agent.apply_compaction("摘要");
+    agent.apply_compaction("摘要", 0);
 
     agent.messages.push(Arc::new(
         ChatCompletionRequestUserMessage {
@@ -116,6 +116,273 @@ fn apply_compaction_then_append() {
         agent.messages[2].as_ref(),
         CompatibleChatCompletionRequestMessage::User(_)
     ));
+}
+
+fn assistant_text(text: &str) -> SharedMessage {
+    Arc::new(
+        ChatCompletionRequestAssistantMessage {
+            content: Some(
+                async_openai::types::chat::ChatCompletionRequestAssistantMessageContent::Text(
+                    text.to_string(),
+                ),
+            ),
+            ..Default::default()
+        }
+        .into(),
+    )
+}
+
+fn system_message(text: &str) -> SharedMessage {
+    Arc::new(
+        async_openai::types::chat::ChatCompletionRequestSystemMessage {
+            content: async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
+                text.to_string(),
+            ),
+            name: None,
+        }
+        .into(),
+    )
+}
+
+/// The plan's worked example: two user turns, each with one tool round.
+/// Per-message estimates (overhead 4 + chars/4): U=5, A(tc)=6, T=5, A=7.
+fn two_round_context() -> Vec<SharedMessage> {
+    vec![
+        system_message("sys"),
+        user_msg("one"),
+        assistant_with_tool_calls(&["call_1"]),
+        tool_result_msg("call_1"),
+        assistant_text("answer one"),
+        user_msg("two"),
+        assistant_with_tool_calls(&["call_2"]),
+        tool_result_msg("call_2"),
+        assistant_text("answer two"),
+    ]
+}
+
+fn tokens_of(ctx: &[SharedMessage], range: std::ops::Range<usize>) -> u32 {
+    ctx[range].iter().map(estimate_tokens).sum()
+}
+
+#[test]
+fn apply_compaction_keeps_tail_verbatim() {
+    let mut agent = make_test_agent();
+    agent.set_system_prompt("sys");
+    agent.messages = two_round_context();
+    let originals = agent.messages.clone();
+
+    // Keep the second turn (4 messages: indexes 5..9)
+    agent.apply_compaction("S", 4);
+
+    assert_eq!(agent.messages.len(), 6);
+    assert!(matches!(
+        agent.messages[0].as_ref(),
+        CompatibleChatCompletionRequestMessage::System(_)
+    ));
+    assert!(matches!(
+        agent.messages[1].as_ref(),
+        CompatibleChatCompletionRequestMessage::User(u)
+            if matches!(&u.content, ChatCompletionRequestUserMessageContent::Text(t) if t == "[Context Summary]\nS")
+    ));
+    // Verbatim means the very same Arcs — images and all survive untouched
+    for (i, orig) in originals[5..].iter().enumerate() {
+        assert!(Arc::ptr_eq(&agent.messages[2 + i], orig));
+    }
+}
+
+#[test]
+fn apply_compaction_keeps_tail_images() {
+    let mut agent = make_test_agent();
+    agent.set_system_prompt("sys");
+    let with_image = Arc::new(build_user_message("看图", &[png_attachment()]));
+    agent.messages = vec![agent.messages[0].clone(), user_msg("old"), with_image];
+
+    agent.apply_compaction("S", 1);
+
+    assert_eq!(agent.messages.len(), 3);
+    match agent.messages[2].as_ref() {
+        CompatibleChatCompletionRequestMessage::User(u) => {
+            assert!(matches!(
+                &u.content,
+                ChatCompletionRequestUserMessageContent::Array(parts)
+                    if parts.len() == 2
+            ));
+        }
+        _ => panic!("expected the image message verbatim"),
+    }
+}
+
+#[test]
+fn apply_compaction_replaces_old_summary_and_clamps_kept_rows() {
+    let mut agent = make_test_agent();
+    agent.set_system_prompt("sys");
+    let (u_msg, a_msg) = (user_msg("u"), assistant_text("a"));
+    agent.messages = vec![
+        agent.messages[0].clone(),
+        context_summary_message("old"),
+        u_msg.clone(),
+        a_msg.clone(),
+    ];
+
+    // kept_rows above the list length: everything stays (verbatim), the old
+    // summary is replaced and the system prompt survives the clamp
+    agent.apply_compaction("new", 99);
+
+    assert_eq!(agent.messages.len(), 4);
+    assert!(matches!(
+        agent.messages[0].as_ref(),
+        CompatibleChatCompletionRequestMessage::System(_)
+    ));
+    assert_eq!(user_text(&agent.messages[1]), "[Context Summary]\nnew");
+    assert!(Arc::ptr_eq(&agent.messages[2], &u_msg));
+    assert!(Arc::ptr_eq(&agent.messages[3], &a_msg));
+}
+
+#[test]
+fn split_zero_budget_is_a_full_compaction() {
+    let split = compaction_split(&two_round_context(), 0).unwrap();
+    assert_eq!(split.tail_start, 9);
+    assert_eq!(split.head_rows, 8);
+    assert_eq!(split.kept_rows, 0);
+}
+
+#[test]
+fn split_everything_within_budget_is_none() {
+    let ctx = two_round_context();
+    assert!(compaction_split(&ctx, u32::MAX).is_none());
+    // Only a system prompt / only a summary: nothing to compact either
+    assert!(compaction_split(&[system_message("sys")], 10).is_none());
+    assert!(compaction_split(&[system_message("sys"), context_summary_message("s")], 10).is_none());
+}
+
+#[test]
+fn split_cuts_on_round_boundaries_by_budget() {
+    // Round 1 = indexes 1..5, round 2 = 5..9 (23 estimated tokens each)
+    let ctx = two_round_context();
+    assert_eq!(tokens_of(&ctx, 5..9), 23);
+
+    // Budget fits exactly the second round: the cut is the user message "two"
+    let split = compaction_split(&ctx, 23).unwrap();
+    assert_eq!(split.tail_start, 5);
+    assert_eq!(split.head_rows, 4);
+    assert_eq!(split.kept_rows, 4);
+
+    // One token short: still the last round — it is kept whole regardless
+    let split = compaction_split(&ctx, 22).unwrap();
+    assert_eq!(split.tail_start, 5);
+
+    // Both rounds fit: nothing to compact
+    assert!(compaction_split(&ctx, 46).is_none());
+}
+
+#[test]
+fn split_continuation_tool_round_is_a_cut_point() {
+    // A user turn with two tool rounds: the second assistant tool-call round
+    // (after a tool result) may start the tail mid-turn
+    let ctx = vec![
+        system_message("sys"),
+        user_msg("one"),
+        assistant_with_tool_calls(&["call_1"]),
+        tool_result_msg("call_1"),
+        assistant_with_tool_calls(&["call_2"]), // <- round start (prev is Tool)
+        tool_result_msg("call_2"),
+        assistant_text("answer one"),
+    ];
+    let round_tokens = tokens_of(&ctx, 4..7);
+    let split = compaction_split(&ctx, round_tokens).unwrap();
+    assert_eq!(
+        split.tail_start, 4,
+        "cut before the continuation tool round"
+    );
+    assert_eq!(split.head_rows, 3);
+    assert_eq!(split.kept_rows, 3);
+
+    // A budget that also fits the first round keeps everything: nothing to do
+    assert!(compaction_split(&ctx, tokens_of(&ctx, 1..7)).is_none());
+}
+
+#[test]
+fn split_never_cuts_between_tool_results_and_their_attachment_message() {
+    // The synthesized tool-attachment user message (prev is Tool) belongs to
+    // the round above it, and the assistant tool-call round that follows it is
+    // not a cut point either (its predecessor is a User message). With a
+    // one-token budget the cut must therefore fall on the next real user
+    // message (index 8), never at index 5.
+    let ctx = vec![
+        system_message("sys"),
+        user_msg("one"), // 1
+        assistant_with_tool_calls(&["call_1"]),
+        tool_result_msg("call_1"),
+        user_msg("[Image(s) attached from tool \"read\": a.png]"),
+        assistant_with_tool_calls(&["call_2"]), // 5 — not a round start
+        tool_result_msg("call_2"),
+        assistant_text("answer one"),
+        user_msg("two"), // 8 — round start
+        assistant_text("answer two"),
+    ];
+    let split = compaction_split(&ctx, 1).unwrap();
+    assert_eq!(split.tail_start, 8);
+    assert_eq!(split.kept_rows, 2);
+}
+
+#[test]
+fn split_old_summary_always_belongs_to_the_head() {
+    let ctx = vec![
+        system_message("sys"),
+        context_summary_message("old"),
+        user_msg("u2"),
+        assistant_text("a2"),
+    ];
+    // Both fit: nothing to compact — re-summarizing a summary alone is refused
+    assert!(compaction_split(&ctx, 1_000).is_none());
+    // Full compaction: the summary row is not counted (it is not a row)
+    let split = compaction_split(&ctx, 0).unwrap();
+    assert_eq!(split.head_rows, 2);
+    assert_eq!(split.kept_rows, 0);
+}
+
+#[test]
+fn resolve_keep_tokens_prefers_partial_then_full_else_none() {
+    let mut agent = make_test_agent();
+    agent.set_system_prompt("sys");
+    // Both rounds inside the budget: nothing outside it, but a full
+    // compaction still has two rounds to summarize
+    agent.messages = two_round_context();
+    assert_eq!(agent.resolve_keep_tokens(1_000), Some(0));
+    // Only the newest round fits: it stays verbatim, the head is summarized
+    assert_eq!(agent.resolve_keep_tokens(23), Some(23));
+
+    // A single round can never be split (its reply is not a cut point):
+    // only the full compaction is viable
+    agent.messages = vec![system_message("sys"), user_msg("u"), assistant_text("a")];
+    assert_eq!(agent.resolve_keep_tokens(1_000), Some(0));
+
+    // One row (or none) is never summarized on its own
+    agent.messages = vec![system_message("sys"), user_msg("u")];
+    assert_eq!(agent.resolve_keep_tokens(1_000), None);
+    assert_eq!(agent.resolve_keep_tokens(0), None);
+    agent.messages = vec![system_message("sys")];
+    assert_eq!(agent.resolve_keep_tokens(0), None);
+}
+
+#[test]
+fn estimate_tokens_counts_cjk_and_ascii() {
+    // 4 overhead + ceil(8 ascii / 4)
+    assert_eq!(estimate_tokens(&user_msg("abcdefgh")), 6);
+    // 4 overhead + 2 CJK code points
+    assert_eq!(estimate_tokens(&user_msg("中文")), 6);
+    // Mixed: 4 + 2 CJK + ceil(6 ascii / 4)
+    assert_eq!(estimate_tokens(&user_msg("中文 hello")), 4 + 2 + 2);
+    // Image parts carry the flat cost
+    assert_eq!(estimate_tokens(&user_msg("")), 4);
+    let with_image = Arc::new(build_user_message("", &[png_attachment()]));
+    assert_eq!(estimate_tokens(&with_image), 4 + 1024);
+    // Tool calls count name + arguments; tool results count their text
+    assert_eq!(
+        estimate_tokens(&assistant_with_tool_calls(&["call_1"])),
+        4 + 1 + 1
+    );
+    assert_eq!(estimate_tokens(&tool_result_msg("call_1")), 4 + 1);
 }
 
 fn user_msg(text: &str) -> SharedMessage {

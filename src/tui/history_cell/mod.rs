@@ -437,12 +437,22 @@ pub(crate) fn messages_to_cells(
             }
             Message::CompactMarker {
                 compacted_count,
+                kept_count,
                 total_ms,
             } => {
-                let label = if let Some(ms) = total_ms {
-                    format!("─ Context compacted ({}s) ", format_seconds(*ms))
-                } else {
-                    "─ Context compacted ".to_string()
+                let label = match (kept_count, total_ms) {
+                    (Some(kept), Some(ms)) => format!(
+                        "─ Context compacted ({} msgs · kept {kept} · {}) ",
+                        compacted_count,
+                        format_seconds(*ms)
+                    ),
+                    (Some(kept), None) => {
+                        format!("─ Context compacted ({compacted_count} msgs · kept {kept}) ")
+                    }
+                    (None, Some(ms)) => {
+                        format!("─ Context compacted ({}) ", format_seconds(*ms))
+                    }
+                    (None, None) => "─ Context compacted ".to_string(),
                 };
                 cells.push(Box::new(DividerCell {
                     label,

@@ -380,7 +380,7 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "compact",
-        description: "压缩上下文（总结历史对话）",
+        description: "压缩上下文（总结较早的对话，保留最近内容）",
         web: WebCommandKind::Setting,
     },
     SlashCommand {

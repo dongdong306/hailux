@@ -57,6 +57,7 @@ impl App {
             {
                 display_messages.push(Message::CompactMarker {
                     compacted_count: idx,
+                    kept_count: None,
                     total_ms: None,
                 });
                 compact_marker_inserted = true;
@@ -177,6 +178,7 @@ impl App {
         {
             display_messages.push(Message::CompactMarker {
                 compacted_count: stored.len(),
+                kept_count: None,
                 total_ms: None,
             });
         }
@@ -199,7 +201,10 @@ impl App {
             }
         }
 
-        if !chat_messages.is_empty() {
+        // Rebuild whenever there is anything to carry: active rows, or a
+        // summary alone (a fully compacted session must not lose its summary
+        // on restart)
+        if !chat_messages.is_empty() || compact_summary.is_some() {
             let system_prompt = self.agent.take_system_prompt();
 
             let mut final_messages = Vec::new();
@@ -215,16 +220,11 @@ impl App {
                 ));
             }
 
+            // The summary is not a row: it goes right before the active rows
+            // (compaction only ever marks a prefix, so that is "after the
+            // last compacted row")
             if let Some(ref summary) = compact_summary {
-                final_messages.push(std::sync::Arc::new(
-                    async_openai::types::chat::ChatCompletionRequestUserMessage {
-                        content: async_openai::types::chat::ChatCompletionRequestUserMessageContent::Text(
-                            format!("[Context Summary]\n{}", summary),
-                        ),
-                        name: None,
-                    }
-                    .into(),
-                ));
+                final_messages.push(crate::agent::context_summary_message(summary));
             }
 
             final_messages.extend(chat_messages);

@@ -187,6 +187,10 @@ pub enum CoreEvent {
         summary: String,
         session_id: String,
         usage: Option<CompactUsage>,
+        /// Messages kept verbatim after the summary: the length of the
+        /// in-memory tail and the number of rows the consumer must leave
+        /// active in storage (1:1). 0 = full compaction.
+        kept_rows: usize,
     },
     CompactError(String),
 }
