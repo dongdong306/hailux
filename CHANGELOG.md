@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/dongdong306/hailux/compare/v0.13.1...v0.14.0) (2026-12-18)
+
+
+### Improvements
+
+* **commands:** share the slash command table and prompt expansion across TUI and Web ([7303fac](https://github.com/dongdong306/hailux/commit/7303facdbb7f425f9e8785b628f0dd53b5201f77))
+* **compaction:** keep recent rounds verbatim and summarize only the older context ([5ea5280](https://github.com/dongdong306/hailux/commit/5ea52809c6cb43db2b172cc93f3bb182d94af6b3))
+* **skills:** reference skills explicitly with [@skill](https://github.com/skill): mentions ([270da1c](https://github.com/dongdong306/hailux/commit/270da1cbd9420cf4df7cbfda6b48dc47c866190e))
+* **tui:** highlight image placeholders and renumber them in text order ([526c820](https://github.com/dongdong306/hailux/commit/526c820a722307830dec660a94028d37d5a058fa))
+* **tui:** show sending state for queued and pending interjection messages ([dee49cb](https://github.com/dongdong306/hailux/commit/dee49cbc9f8b041f9f4eefff182e46c206c16a95))
+
+
+### Documentation
+
+* move behavior details from AGENTS.md into module docs ([7e501e6](https://github.com/dongdong306/hailux/commit/7e501e6a6ea7a68162204ab4dec2019d01536824))
+
 ## [0.13.1](https://github.com/dongdong306/hailux/compare/v0.13.0...v0.13.1) (2026-11-26)
 
 
